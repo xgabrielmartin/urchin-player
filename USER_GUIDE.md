@@ -128,7 +128,7 @@ The row with ◀ ▶, the path, EQ, Shuffle and Pin Folder is hidden when you
 start Urchin; press any key and it comes out. 5 seconds into a song you
 picked, it goes away along with the other folders, leaving just the music. Any
 folder navigation key (`←` `→`, `h` `l`, `Backspace`, `Tab`) brings it back.
-Moving the mouse on its row shows it too, for 3 seconds after the mouse stops.
+Moving the mouse onto its row shows it too, for as long as the pointer stays there.
 
 ## While a song plays
 
@@ -141,9 +141,9 @@ song's folder. Moving up and down in it (arrows, `j` `k`, `Page Up`/`Down`,
 If you are browsing the folder that's playing and move up or down, it goes to
 one pane right away instead of waiting.
 
-If you navigate away while the same song keeps playing, one pane (and in
-Minimalist View the empty toolbar row) comes back 5 seconds after your last
-key or click. A new song, a restart or a different song cancels it.
+If you navigate away while the same song keeps playing, even in its first
+5 seconds, one pane (and in Minimalist View the empty toolbar row) comes back
+30 seconds after your last key or click. A new song, a restart or a different song cancels it.
 
 A title too long for its space scrolls slowly from right to left.
 

@@ -3,7 +3,25 @@ use super::*;
 impl App {
     pub fn check_solo(&mut self) {
         self.check_resume_solo();
-        let Some(serial) = self.solo_for else { return };
+        let Some(serial) = self.solo_for else {
+            self.solo_origin = None;
+            return;
+        };
+        let here = self.current_dir();
+        if self.solo_origin.as_ref().is_none_or(|(s, _)| *s != serial) {
+            self.solo_origin = Some((serial, here.clone()));
+        }
+        let origin = self.solo_origin.as_ref().map(|(_, d)| d.clone()).unwrap_or_default();
+        if here != origin && !self.listening_in_this_folder() {
+            if self.status.plays >= serial && self.status.state == State::Playing {
+                if let Some(song) = self.status.current().cloned() {
+                    self.solo_for = None;
+                    self.solo_origin = None;
+                    self.resume_solo = Some((self.status.plays, song, self.status.position + RESUME_SOLO_AFTER_SECS));
+                }
+            }
+            return;
+        }
         if self.in_view() {
             return;
         }
@@ -23,7 +41,7 @@ impl App {
         if std::mem::take(&mut self.solo_seen) {
             if let (State::Playing, Some(song)) = (self.status.state, song.clone()) {
                 if self.solo_for.is_none() {
-                    self.resume_solo = Some((self.status.plays, song, self.status.position + SOLO_AFTER_SECS));
+                    self.resume_solo = Some((self.status.plays, song, self.status.position + RESUME_SOLO_AFTER_SECS));
                 }
             }
             return;
@@ -45,7 +63,7 @@ impl App {
 
     pub(super) fn touch_resume_solo(&mut self) {
         if let Some((_, _, at)) = self.resume_solo.as_mut() {
-            *at = self.status.position + SOLO_AFTER_SECS;
+            *at = self.status.position + RESUME_SOLO_AFTER_SECS;
         }
     }
 
@@ -71,7 +89,7 @@ impl App {
     }
 
     fn toolbar_peeking(&self) -> bool {
-        self.pointer_row == Some(self.toolbar_row) && self.toolbar_peek_until.is_some_and(|t| Instant::now() < t)
+        self.pointer_row == Some(self.toolbar_row)
     }
 
     pub fn current_dir(&self) -> PathBuf {
@@ -248,7 +266,6 @@ impl App {
 
     pub fn on_focus_lost(&mut self) {
         self.pointer_row = None;
-        self.toolbar_peek_until = None;
         self.menu_peek = false;
     }
 

@@ -763,7 +763,44 @@ fn one_pane_thirteen_seconds_into_a_song_then_back_to_two() {
 }
 
 #[test]
-fn one_pane_comes_back_thirteen_seconds_after_you_navigate_away_from_the_same_song() {
+fn browsing_away_before_one_pane_kicks_in_waits_thirty_seconds() {
+    let _g = serial();
+    let root = library();
+    let music = root.join("Music");
+    let album = music.join("punk/hardcore/Minor Threat/Complete Discography");
+    let song = album.join("02 - I Don't Wanna Hear It.wav");
+    let mut app = App::new(Some(music));
+    app.settings.compact = true;
+    render(&mut app);
+    app.navigate_to(&album);
+    render(&mut app);
+    let row = app.levels[app.focus].entries.iter().position(|e| e.path == song).unwrap();
+    let col = app.focus;
+    click(&mut app, |t| *t == Target::Row { col, row });
+    click(&mut app, |t| *t == Target::Row { col, row });
+    app.status.plays = app.engine.plays_sent();
+    app.status.state = crate::audio::State::Playing;
+    app.status.queue = std::sync::Arc::new(vec![album.join("01 - Filler.wav"), song.clone()]);
+    app.status.index = 1;
+    app.status.position = 1.0;
+    app.check_solo();
+    assert!(!app.solo);
+    key(&mut app, KeyCode::Left);
+    app.check_solo();
+    app.status.position = 6.0;
+    app.check_solo();
+    assert!(!app.solo, "pulled back to the playing folder while browsing");
+    app.status.position = 30.0;
+    app.check_solo();
+    assert!(!app.solo, "came back before 30 s");
+    app.status.position = 31.0;
+    app.check_solo();
+    assert!(app.solo);
+    assert_eq!(app.current_dir(), album);
+}
+
+#[test]
+fn one_pane_comes_back_thirty_seconds_after_you_navigate_away_from_the_same_song() {
     let _g = serial();
     let root = library();
     let music = root.join("Music");
@@ -798,16 +835,16 @@ fn one_pane_comes_back_thirteen_seconds_after_you_navigate_away_from_the_same_so
     assert!(!app.solo);
     assert!(toolbar_shown(&mut app));
 
-    app.status.position = 44.0;
+    app.status.position = 69.0;
     app.check_solo();
-    assert!(!app.solo, "came back before 5 s");
+    assert!(!app.solo, "came back before 30 s");
 
     key(&mut app, KeyCode::Down);
-    app.status.position = 48.0;
+    app.status.position = 98.0;
     app.check_solo();
     assert!(!app.solo, "the key press didn't restart the wait");
 
-    app.status.position = 49.0;
+    app.status.position = 99.0;
     app.check_solo();
     assert!(app.solo);
     assert_eq!(app.current_dir(), album);
@@ -817,7 +854,7 @@ fn one_pane_comes_back_thirteen_seconds_after_you_navigate_away_from_the_same_so
     key(&mut app, KeyCode::Left);
     app.check_solo();
     assert!(!app.solo);
-    app.status.position = 79.0;
+    app.status.position = 129.0;
     app.check_solo();
     assert!(app.solo);
 

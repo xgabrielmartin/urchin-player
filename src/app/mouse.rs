@@ -20,7 +20,6 @@ impl App {
         let target = self.hit_test(m.column, m.row);
         let reveals_toolbar = self.toolbar_hidden() && m.row == self.toolbar_row;
         self.pointer_row = Some(m.row);
-        self.toolbar_peek_until = (m.row == self.toolbar_row).then(|| Instant::now() + TOOLBAR_PEEK);
         if !matches!(m.kind, MouseEventKind::Moved) {
             self.touch_resume_solo();
         }

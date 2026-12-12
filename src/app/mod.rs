@@ -483,6 +483,7 @@ pub struct App {
     solo_for: Option<u64>,
     solo_seen: bool,
     resume_solo: Option<(u64, PathBuf, f64)>,
+    solo_origin: Option<(u64, PathBuf)>,
     pub status: Status,
     media: Option<crate::mediakeys::Media>,
     kept: Option<queue::Keeper>,
@@ -514,7 +515,6 @@ pub struct App {
     pub menu_peek_held: bool,
     pub pointer_row: Option<u16>,
     pub toolbar_row: u16,
-    pub toolbar_peek_until: Option<Instant>,
     pub toolbar_woken: bool,
     pub drag: Option<Target>,
     pub drag_seek: Option<f64>,
@@ -584,6 +584,7 @@ impl App {
             solo_for: None,
             solo_seen: false,
             resume_solo: None,
+            solo_origin: None,
             status: Status::default(),
             media: None,
             kept: None,
@@ -611,7 +612,6 @@ impl App {
             menu_peek_held: false,
             pointer_row: None,
             toolbar_row: 0,
-            toolbar_peek_until: None,
             toolbar_woken: false,
             drag: None,
             drag_seek: None,
@@ -852,7 +852,7 @@ const VISUALIZER_MENU: [(&str, Visual); 12] = [
 
 pub const SOLO_AFTER_SECS: f64 = 5.0;
 
-pub const TOOLBAR_PEEK: Duration = Duration::from_secs(3);
+pub const RESUME_SOLO_AFTER_SECS: f64 = 30.0;
 
 fn plural(n: usize, one: &str, many: &str) -> String {
     if n == 1 {

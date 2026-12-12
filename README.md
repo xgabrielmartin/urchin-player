@@ -54,8 +54,8 @@ To update, run the same `cargo install` again. To build from a clone of this
 repo instead, use `cargo install --path . --locked` in its folder.
 
 That plain build plays MP3, FLAC, Ogg Vorbis, AAC/M4A, WAV, AIFF and MKV, and
-needs nothing but Rust on macOS and Windows. Linux and the BSDs also need the
-ALSA development files and pkg-config (below).
+needs nothing but Rust on macOS and Windows. Linux and the BSDs also need a C
+toolchain, the ALSA development files and pkg-config (below).
 
 Three more kinds of files are optional Cargo features. Each needs a native library:
 
@@ -81,19 +81,31 @@ brew install pkg-config ffmpeg libopenmpt game-music-emu
 
 ### Debian, Ubuntu, Raspberry Pi OS
 
+Plain build:
+
 ```sh
-sudo apt install pkg-config libasound2-dev
-# only for --features full:
-sudo apt install libclang-dev libavcodec-dev libavformat-dev libavutil-dev \
-  libswresample-dev libopenmpt-dev libgme-dev
+sudo apt install build-essential pkg-config libasound2-dev
+```
+
+With `--features full` (this one command covers everything, so run it instead
+of the one above):
+
+```sh
+sudo apt install build-essential pkg-config libasound2-dev libclang-dev libavcodec-dev libavformat-dev libavutil-dev libswresample-dev libopenmpt-dev libgme-dev
 ```
 
 ### Arch Linux and Omarchy
 
+Plain build:
+
 ```sh
-sudo pacman -S --needed rust pkgconf alsa-lib pipewire-alsa
-# only for --features full:
-sudo pacman -S --needed clang ffmpeg libopenmpt libgme
+sudo pacman -S --needed rust base-devel pkgconf alsa-lib pipewire-alsa
+```
+
+With `--features full` (run this instead of the one above):
+
+```sh
+sudo pacman -S --needed rust base-devel pkgconf alsa-lib pipewire-alsa clang ffmpeg libopenmpt libgme
 ```
 
 `pipewire-alsa` sends Urchin's sound through PipeWire. Installs that picked

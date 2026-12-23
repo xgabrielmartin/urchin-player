@@ -14,7 +14,6 @@ include!(concat!(env!("OUT_DIR"), "/themes_data.rs"));
 pub const DEFAULT_THEME: &str = "HaX0R Blue";
 
 #[derive(Clone, Copy, Debug)]
-#[allow(dead_code)]
 pub struct Palette {
     pub bg: Color,
     pub fg: Color,
@@ -34,8 +33,6 @@ pub struct Palette {
     pub folder: Color,
     pub header: Color,
     pub warn: Color,
-    pub error: Color,
-    pub ok: Color,
     pub analyzer: AnalyzerColors,
 }
 
@@ -107,8 +104,8 @@ const SYNTHWAVE_COLORS: ThemeData = ThemeData {
     sel_bg: None,
     sel_fg: None,
     ansi: [
-        0x1a0933, 0xff4d7d, 0x2ee6a6, 0xffb800, 0x3a8dff, 0xff3cac, 0x2de2e6, 0xe9dcff, 0x4a2c6d, 0xff7a9c, 0x5cffc8, 0xffd93d, 0x36c6ff, 0xff6ec7,
-        0x7df9ff, 0xfff4fb,
+        0x1a0933, 0xff4d7d, 0x2ee6a6, 0xffb800, 0x3a8dff, 0xff3cac, 0x2de2e6, 0xe9dcff, 0x4a2c6d, 0xff7a9c, 0x5cffc8, 0xffd93d, 0x36c6ff, 0xff6ec7, 0x7df9ff,
+        0xfff4fb,
     ],
 };
 
@@ -146,10 +143,8 @@ pub struct ClubLightsColors {
     pub beams: [u32; 10],
 }
 
-const CLUB_LIGHTS_COLORS: ClubLightsColors = ClubLightsColors {
-    ground: 0x0c0c1e,
-    beams: [0xff3b30, 0xff7a1a, 0xffc21a, 0xa6ff2e, 0x25f07a, 0x1ee6e0, 0x2aa0ff, 0x7a5cff, 0xd23cff, 0xff3ca8],
-};
+const CLUB_LIGHTS_COLORS: ClubLightsColors =
+    ClubLightsColors { ground: 0x0c0c1e, beams: [0xff3b30, 0xff7a1a, 0xffc21a, 0xa6ff2e, 0x25f07a, 0x1ee6e0, 0x2aa0ff, 0x7a5cff, 0xd23cff, 0xff3ca8] };
 
 pub fn club_lights_colors() -> ClubLightsColors {
     CLUB_LIGHTS_COLORS
@@ -219,14 +214,14 @@ impl ThemeData {
                 }
             }
         }
-        let (line_a, line_b, _third) = match best {
+        let (line_a, line_b) = match best {
             Some(([i, j, k], _)) => {
-                let pairs = [(hue_gap(uniq[i].0, uniq[j].0), i, j, k), (hue_gap(uniq[i].0, uniq[k].0), i, k, j), (hue_gap(uniq[j].0, uniq[k].0), j, k, i)];
-                let &(_, x, y, z) = pairs.iter().fold(&pairs[0], |m, p| if p.0 > m.0 { p } else { m });
+                let pairs = [(hue_gap(uniq[i].0, uniq[j].0), i, j), (hue_gap(uniq[i].0, uniq[k].0), i, k), (hue_gap(uniq[j].0, uniq[k].0), j, k)];
+                let &(_, x, y) = pairs.iter().fold(&pairs[0], |m, p| if p.0 > m.0 { p } else { m });
                 let (x, y) = if hue_gap(uniq[x].0, 30.0) > hue_gap(uniq[y].0, 30.0) { (y, x) } else { (x, y) };
-                (uniq[x].2, uniq[y].2, uniq[z].2)
+                (uniq[x].2, uniq[y].2)
             }
-            None => (fg, mix(fg, a[12], 0.5), mix(bg, fg, 0.3)),
+            None => (fg, mix(fg, a[12], 0.5)),
         };
         let fill = bg;
         let near = lifted_off(line_a, fill, 3.0);
@@ -237,11 +232,7 @@ impl ThemeData {
             let fits = |c: u32| contrast(c, fill) >= 3.0 && rgb_distance(near, c) >= 60.0;
             far = shades.into_iter().find(|&c| fits(c)).unwrap_or(shades[2]);
         }
-        LinesColors {
-            fill,
-            near,
-            far,
-        }
+        LinesColors { fill, near, far }
     }
 }
 
@@ -375,12 +366,7 @@ fn cursor_shade(a: &[u32; 16], bg: u32, fg: u32) -> u32 {
     }
     let towards = if luminance(bg) < luminance(fg) { 0xFFFFFF } else { 0x000000 };
     let score = |c: u32| apart(c, a[10]).min(apart(c, a[12]));
-    a.iter()
-        .copied()
-        .chain([fg, towards])
-        .filter(|&c| contrast(c, bg) >= MIN_CONTRAST)
-        .max_by(|&x, &y| score(x).total_cmp(&score(y)))
-        .unwrap_or(fg)
+    a.iter().copied().chain([fg, towards]).filter(|&c| contrast(c, bg) >= MIN_CONTRAST).max_by(|&x, &y| score(x).total_cmp(&score(y))).unwrap_or(fg)
 }
 
 fn readable_on(c: u32, bg: u32, fg: u32) -> u32 {
@@ -484,8 +470,6 @@ impl ThemeData {
             folder: to_color(a[12]),
             header: to_color(a[11]),
             warn: to_color(a[3]),
-            error: to_color(a[1]),
-            ok: to_color(a[2]),
             analyzer: analyzer_colors(bg, fg, accent),
         }
     }
@@ -602,9 +586,6 @@ fn bokeh_ramps(a: &[u32; 16], ground: u32, main: u32, core: u32, light: bool) ->
 }
 
 impl ThemeData {
-}
-
-impl ThemeData {
     pub fn synth_colors(&self) -> SynthColors {
         let (bg, fg, a) = (self.bg, self.fg, &self.ansi);
         let glass = glass(bg, fg);
@@ -675,10 +656,7 @@ fn lifted_to(c: u32, floor: f32) -> u32 {
 
 fn hot_core(main: u32, glass: u32, bg: u32, fg: u32, ansi: &[u32; 16]) -> u32 {
     let need = luminance(main) + 0.08;
-    [fg, ansi[15], ansi[7], bg]
-        .into_iter()
-        .find(|&c| luminance(c) >= need && contrast(c, glass) >= 7.0)
-        .unwrap_or_else(|| mix(main, 0xFFFFFF, 0.75))
+    [fg, ansi[15], ansi[7], bg].into_iter().find(|&c| luminance(c) >= need && contrast(c, glass) >= 7.0).unwrap_or_else(|| mix(main, 0xFFFFFF, 0.75))
 }
 
 pub fn index_of(name: &str) -> Option<usize> {
@@ -885,10 +863,13 @@ mod lines_colors_tests {
 
     #[test]
     fn the_colors_follow_the_theme() {
-        let mut sets: Vec<[u32; 3]> = THEMES.iter().map(|t| {
-            let c = t.lines_colors();
-            [c.fill, c.near, c.far]
-        }).collect();
+        let mut sets: Vec<[u32; 3]> = THEMES
+            .iter()
+            .map(|t| {
+                let c = t.lines_colors();
+                [c.fill, c.near, c.far]
+            })
+            .collect();
         sets.sort_unstable();
         sets.dedup();
         assert!(sets.len() > 500, "only {} different sets in {} themes", sets.len(), THEMES.len());

@@ -1,14 +1,9 @@
-#[cfg(any(feature = "tracker", feature = "chiptune"))]
-use std::ffi::{CStr, CString};
 use std::fs::File;
-#[cfg(any(feature = "tracker", feature = "chiptune"))]
-#[allow(unused_imports)]
-use std::os::raw::{c_char, c_double, c_int, c_short, c_void};
 use std::path::Path;
 #[cfg(feature = "ffmpeg")]
 use std::sync::Once;
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
 use symphonia::core::errors::Error as SymError;
 use symphonia::core::formats::probe::Hint;
@@ -41,6 +36,11 @@ pub struct Gain {
 }
 
 impl Gain {
+    fn is_key(key: &str) -> bool {
+        let key = key.to_ascii_lowercase();
+        key.contains("replaygain_") || key.contains("r128_")
+    }
+
     pub fn read(&mut self, key: &str, value: &str) {
         let key = key.to_ascii_lowercase();
         let ends = |name: &str| key.ends_with(name);
@@ -77,16 +77,12 @@ fn parse_r128(value: &str) -> Option<f32> {
     Some(q as f32 / 256.0 + 5.0)
 }
 
-pub const EXTENSIONS: &[&str] = &[
-    "mp3", "mp2", "mp1", "flac", "ogg", "oga", "m4a", "m4b", "mp4", "aac", "alac", "wav", "wave",
-    "aif", "aiff", "aifc", "caf", "mka", "webm",
-];
+pub const EXTENSIONS: &[&str] =
+    &["mp3", "mp2", "mp1", "flac", "ogg", "oga", "m4a", "m4b", "mp4", "aac", "alac", "wav", "wave", "aif", "aiff", "aifc", "caf", "mka", "webm"];
 
-pub const FFMPEG_EXTENSIONS: &[&str] =
-    &["opus", "wma", "wv", "ape", "mpc", "mp+", "mpp", "dsf", "dff", "tta", "ac3"];
+pub const FFMPEG_EXTENSIONS: &[&str] = &["opus", "wma", "wv", "ape", "mpc", "mp+", "mpp", "dsf", "dff", "tta", "ac3"];
 
-pub const GME_EXTENSIONS: &[&str] =
-    &["ay", "gbs", "gym", "hes", "kss", "nsf", "nsfe", "sap", "spc", "vgm", "vgz"];
+pub const GME_EXTENSIONS: &[&str] = &["ay", "gbs", "gym", "hes", "kss", "nsf", "nsfe", "sap", "spc", "vgm", "vgz"];
 
 pub fn is_playable(ext: &str) -> bool {
     let ext = ext.to_ascii_lowercase();
@@ -152,13 +148,19 @@ impl Backend for Guarded {
     }
 }
 
+const LONGEST: f64 = 366.0 * 24.0 * 3600.0;
+
+fn believable(seconds: f64) -> f64 {
+    if (0.0..=LONGEST).contains(&seconds) { seconds } else { 0.0 }
+}
+
 pub fn open(path: &Path) -> Result<Opened> {
     let size = regular_file(path)?;
     let o = guard("open", path, || open_unguarded(path, size))?;
-    Ok(Opened { backend: Box::new(Guarded { inner: o.backend, dead: false }), ..o })
+    Ok(Opened { backend: Box::new(Guarded { inner: o.backend, dead: false }), duration: believable(o.duration), ..o })
 }
 
-#[cfg_attr(not(any(feature = "tracker", feature = "chiptune")), allow(unused_variables))]
+#[cfg_attr(not(any(feature = "tracker", feature = "chiptune")), expect(unused_variables))]
 fn open_unguarded(path: &Path, size: u64) -> Result<Opened> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     #[cfg(feature = "chiptune")]
@@ -231,6 +233,17 @@ pub fn each_tag(format: &mut dyn FormatReader, path: &Path, mut f: impl FnMut(&T
     }
 }
 
+const TAG_MAX: usize = 1024;
+
+fn clean(text: &str) -> String {
+    let text = text.trim_matches(|c: char| c.is_whitespace() || c.is_control());
+    let mut end = text.len().min(TAG_MAX);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].replace(char::is_control, " ")
+}
+
 pub fn tag_text(t: &Tag) -> String {
     match &t.std {
         Some(
@@ -243,8 +256,8 @@ pub fn tag_text(t: &Tag) -> String {
             | StandardTag::ReplayGainTrackPeak(v)
             | StandardTag::ReplayGainAlbumGain(v)
             | StandardTag::ReplayGainAlbumPeak(v),
-        ) => v.to_string(),
-        _ => t.raw.value.to_string(),
+        ) => clean(v),
+        _ => clean(&t.raw.value.to_string()),
     }
 }
 
@@ -262,16 +275,12 @@ fn open_symphonia(path: &Path) -> Result<Opened> {
             Some(StandardTag::ReplayGainTrackPeak(_)) => gain.read("replaygain_track_peak", &text()),
             Some(StandardTag::ReplayGainAlbumGain(_)) => gain.read("replaygain_album_gain", &text()),
             Some(StandardTag::ReplayGainAlbumPeak(_)) => gain.read("replaygain_album_peak", &text()),
-            _ => gain.read(&t.raw.key, &text()),
+            _ if Gain::is_key(&t.raw.key) => gain.read(&t.raw.key, &text()),
+            _ => {}
         }
     });
     let track = format.first_track_known_codec(TrackType::Audio).ok_or_else(|| anyhow!("no audio track"))?;
-    let params = track
-        .codec_params
-        .as_ref()
-        .and_then(|p| p.audio())
-        .ok_or_else(|| anyhow!("no audio track"))?
-        .clone();
+    let params = track.codec_params.as_ref().and_then(|p| p.audio()).ok_or_else(|| anyhow!("no audio track"))?.clone();
     let track_id = track.id;
     let time_base = track.time_base;
     let rate = params.sample_rate.unwrap_or(44_100);
@@ -349,10 +358,10 @@ impl Backend for Sym {
 #[cfg(feature = "ffmpeg")]
 mod ffmpeg {
     use super::*;
-    use ffmpeg_next as ff;
     use ff::software::resampling;
     use ff::util::channel_layout::ChannelLayout;
     use ff::util::format::sample::{Sample, Type as SampleType};
+    use ffmpeg_next as ff;
 
     static INIT: Once = Once::new();
 
@@ -434,24 +443,13 @@ mod ffmpeg {
                 frame.set_channel_layout(ChannelLayout::default(frame.channels() as i32));
             }
             let key = (frame.format(), frame.channel_layout().bits(), frame.rate());
-            let stale = match &self.resampler {
-                Some((_, f, b, rt)) => (*f, *b, *rt) != key,
-                None => true,
-            };
-            if stale {
-                match resampling::Context::get(
-                    frame.format(),
-                    frame.channel_layout(),
-                    frame.rate(),
-                    Sample::F32(SampleType::Planar),
-                    ChannelLayout::STEREO,
-                    frame.rate(),
-                ) {
-                    Ok(c) => self.resampler = Some((c, key.0, key.1, key.2)),
-                    Err(_) => return false,
-                }
+            if self.resampler.as_ref().is_none_or(|(_, f, b, rt)| (*f, *b, *rt) != key) {
+                let planar = Sample::F32(SampleType::Planar);
+                let made = resampling::Context::get(frame.format(), frame.channel_layout(), frame.rate(), planar, ChannelLayout::STEREO, frame.rate());
+                let Ok(swr) = made else { return false };
+                self.resampler = Some((swr, key.0, key.1, key.2));
             }
-            let (swr, ..) = self.resampler.as_mut().unwrap();
+            let Some((swr, ..)) = &mut self.resampler else { return false };
             let mut out = ff::frame::Audio::empty();
             if swr.run(frame, &mut out).is_err() {
                 return false;
@@ -471,11 +469,7 @@ mod ffmpeg {
                 }
                 got = true;
             }
-            if got {
-                Some(true)
-            } else {
-                None
-            }
+            if got { Some(true) } else { None }
         }
     }
 
@@ -519,7 +513,10 @@ mod ffmpeg {
 }
 
 #[cfg(feature = "tracker")]
+#[expect(unsafe_code)]
 mod openmpt {
+    use std::ffi::{CStr, CString, c_char, c_double, c_int, c_void};
+
     use super::*;
 
     const RATE: u32 = 48_000;
@@ -530,7 +527,7 @@ mod openmpt {
     }
 
     #[link(name = "openmpt")]
-    extern "C" {
+    unsafe extern "C" {
         fn openmpt_is_extension_supported(ext: *const c_char) -> c_int;
         fn openmpt_module_create_from_memory2(
             data: *const c_void,
@@ -569,10 +566,9 @@ mod openmpt {
         }
     }
 
-    fn metadata(m: *mut Module, key: &str) -> String {
-        let k = CString::new(key).unwrap();
+    fn metadata(m: *mut Module, key: &CStr) -> String {
         unsafe {
-            let p = openmpt_module_get_metadata(m, k.as_ptr());
+            let p = openmpt_module_get_metadata(m, key.as_ptr());
             if p.is_null() {
                 return String::new();
             }
@@ -602,7 +598,7 @@ mod openmpt {
             return Err(anyhow!("libopenmpt can't read this module (error {err})"));
         }
         let duration = unsafe { openmpt_module_get_duration_seconds(m) };
-        let meta = TrackMeta { title: metadata(m, "title"), artist: metadata(m, "artist"), ..Default::default() };
+        let meta = TrackMeta { title: metadata(m, c"title"), artist: metadata(m, c"artist"), ..Default::default() };
         Ok(Opened { backend: Box::new(Mpt(m)), rate: RATE, duration, meta, gain: Default::default() })
     }
 
@@ -624,7 +620,10 @@ mod openmpt {
 }
 
 #[cfg(feature = "chiptune")]
+#[expect(unsafe_code)]
 mod gme {
+    use std::ffi::{CStr, CString, c_char, c_int, c_short};
+
     use super::*;
 
     const RATE: u32 = 44_100;
@@ -650,7 +649,7 @@ mod gme {
     }
 
     #[link(name = "gme")]
-    extern "C" {
+    unsafe extern "C" {
         fn gme_open_file(path: *const c_char, out: *mut *mut Emu, rate: c_int) -> *const c_char;
         fn gme_delete(e: *mut Emu);
         fn gme_track_count(e: *const Emu) -> c_int;
@@ -664,11 +663,7 @@ mod gme {
     }
 
     fn cstr(p: *const c_char) -> String {
-        if p.is_null() {
-            String::new()
-        } else {
-            unsafe { CStr::from_ptr(p).to_string_lossy().trim().to_string() }
-        }
+        if p.is_null() { String::new() } else { unsafe { CStr::from_ptr(p).to_string_lossy().trim().to_string() } }
     }
 
     struct Gme {
@@ -743,11 +738,9 @@ mod gme {
             if self.done {
                 return false;
             }
-            if unsafe { gme_track_ended(self.emu) } != 0 {
-                if self.track + 1 >= self.lengths.len() || !self.start(self.track + 1) {
-                    self.done = true;
-                    return false;
-                }
+            if unsafe { gme_track_ended(self.emu) } != 0 && (self.track + 1 >= self.lengths.len() || !self.start(self.track + 1)) {
+                self.done = true;
+                return false;
             }
             let mut buf = vec![0i16; 1024 * 2];
             if !unsafe { gme_play(self.emu, buf.len() as c_int, buf.as_mut_ptr()) }.is_null() {
@@ -785,6 +778,25 @@ mod openmpt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tag_text_is_trimmed_and_kept_to_a_length_a_screen_can_use() {
+        assert_eq!(clean(" Time \0\0"), "Time");
+        assert_eq!(clean("Side A\0Side\tB\r\n"), "Side A Side B");
+        assert_eq!(clean(&"x".repeat(50 << 20)).len(), TAG_MAX);
+        let cut = clean(&"é".repeat(TAG_MAX));
+        assert!(cut.len() <= TAG_MAX && cut.chars().all(|c| c == 'é'));
+        assert_eq!(clean(""), "");
+    }
+
+    #[test]
+    fn a_length_no_song_has_is_an_unknown_length() {
+        for bad in [f64::NAN, f64::INFINITY, -1.0, 1e300, 3e22] {
+            assert_eq!(believable(bad), 0.0);
+        }
+        assert_eq!(believable(215.5), 215.5);
+        assert_eq!(believable(100.0 * 3600.0), 360_000.0);
+    }
 
     struct Bomb;
 

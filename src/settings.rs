@@ -151,13 +151,7 @@ impl Default for Settings {
 
 pub fn config_dir() -> PathBuf {
     let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute());
-    let base = xdg.or_else(dirs::config_dir).unwrap_or_else(crate::fsx::home);
-    let dir = base.join("urchin");
-    let old = base.join("batplayer");
-    if !dir.exists() && old.is_dir() {
-        let _ = fs::rename(&old, &dir);
-    }
-    dir
+    xdg.or_else(dirs::config_dir).unwrap_or_else(crate::fsx::home).join("urchin")
 }
 
 fn path() -> PathBuf {
@@ -166,7 +160,9 @@ fn path() -> PathBuf {
 
 pub fn read_json<T: serde::de::DeserializeOwned + Default>(path: &std::path::Path) -> T {
     let Ok(text) = fs::read_to_string(path) else { return T::default() };
-    if let Ok(v) = serde_json::from_str(&text) { v } else {
+    if let Ok(v) = serde_json::from_str(&text) {
+        v
+    } else {
         let mut bad = path.as_os_str().to_owned();
         bad.push(".bad");
         let _ = fs::rename(path, bad);

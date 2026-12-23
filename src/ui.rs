@@ -1,16 +1,19 @@
+use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::Frame;
 use std::borrow::Cow;
 use std::path::Path;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::{Divider, TickRow, menu_title_x, Anchor, App, Hit, NameFor, OpenButton, OpenMenu, OpenMode, Overlay, Target, MENUS};
+use crate::app::{Anchor, App, Divider, Drawn, Hit, MENUS, NameFor, OpenButton, OpenDialog, OpenMenu, OpenMode, Overlay, Target, TickRow, View, menu_title_x};
 use crate::audio::State;
+use crate::eq::{Curve, LABELS, MAX_DB, Source};
 use crate::fsx::{self, Kind};
 use crate::library;
-use crate::search;
+use crate::lock::Lock;
+use crate::scroll;
+use crate::search::{self, Search};
 use crate::settings::Visual;
 use crate::slider;
 use crate::theme::{Palette, Shade, THEMES};
@@ -29,11 +32,26 @@ fn fill(buf: &mut Buffer, r: Rect, style: Style) {
     }
 }
 
+fn plain_ascii(s: &str) -> bool {
+    s.bytes().all(|b| (0x20..0x7f).contains(&b))
+}
+
 fn put(buf: &mut Buffer, x: u16, y: u16, s: &str, style: Style, max: u16) -> u16 {
     if max == 0 || y >= buf.area.height || x >= buf.area.width {
         return 0;
     }
     let max = max.min(buf.area.width - x);
+    if plain_ascii(s) {
+        let cut = s.len() > max as usize;
+        let keep = if cut { max as usize - 1 } else { s.len() };
+        for (cell, ch) in (x..).zip(s[..keep].chars()) {
+            buf[(cell, y)].set_char(ch).set_style(style);
+        }
+        if cut {
+            buf[(x + keep as u16, y)].set_char('…').set_style(style);
+        }
+        return keep as u16 + u16::from(cut);
+    }
     let clipped;
     let text: &str = if s.width() as u16 > max {
         let mut out = String::new();
@@ -96,7 +114,7 @@ fn frame_box(buf: &mut Buffer, r: Rect, border: Style, title: &str, title_style:
 pub fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
     let p = app.palette();
-    app.hits.clear();
+    app.drawn.hits.clear();
     let buf = f.buffer_mut();
     buf.set_style(area, st(p.fg, p.bg));
     if area.width < 30 || area.height < 10 {
@@ -104,33 +122,23 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         return;
     }
 
-    let layout = Layout::sized(
-        area,
-        app.settings.flipped,
-        app.settings.analyzer,
-        app.settings.visual_rows,
-        app.settings.compact,
-        app.settings.visual.slot_shift(),
-    );
-    app.dividers.clear();
-    app.panes_rect = layout.folders;
-    app.analyzer_rect = layout.analyzer;
-    app.screen_h = area.height;
+    let layout =
+        Layout::sized(area, app.settings.flipped, app.settings.analyzer, app.settings.visual_rows, app.settings.compact, app.settings.visual.slot_shift());
+    app.drawn.dividers.clear();
+    app.drawn.panes = layout.folders;
+    app.drawn.analyzer = layout.analyzer;
+    app.drawn.screen_rows = area.height;
     if !app.settings.compact {
         draw_menu_bar(buf, app, &p, area);
     }
-    app.toolbar_row = layout.toolbar.y;
+    app.drawn.toolbar_row = layout.toolbar.y;
     if !app.toolbar_hidden() {
         draw_toolbar(buf, app, &p, area, layout.toolbar.y);
     }
     draw_columns(buf, app, &p, layout.folders);
     if layout.analyzer.height > 0 && layout.folders.height >= 2 {
         let f = layout.folders;
-        let y = if app.settings.flipped {
-            f.y + f.height - 1
-        } else {
-            f.y - visual_gap(false, app.settings.compact)
-        };
+        let y = if app.settings.flipped { f.y + f.height - 1 } else { f.y - visual_gap(false, app.settings.compact) };
         divider_edge(buf, app, &p, Divider::Visual, Rect { x: f.x, y, width: f.width, height: 1 });
     }
     if layout.analyzer.height > 0 {
@@ -144,21 +152,27 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         }
     }
     draw_transport(buf, app, &p, layout.transport);
-    app.content_rect = layout.content;
-    app.free_rect = layout.free;
+    app.drawn.content = layout.content;
+    app.drawn.free = layout.free;
     let content = layout.content;
 
     if app.overlay.is_some() {
         let backdrop = if matches!(app.overlay, Some(Overlay::Equalizer)) { content } else { area };
-        app.hits.push(Hit { rect: backdrop, target: Target::Backdrop });
+        app.drawn.hits.push(Hit { rect: backdrop, target: Target::Backdrop });
         match app.overlay {
             Some(Overlay::Equalizer) => draw_equalizer(buf, app, &p, area),
             Some(Overlay::Theme(_)) => draw_theme_picker(buf, app, &p, area),
             Some(Overlay::Search(_)) => draw_search(buf, app, &p, area),
-            Some(Overlay::Open(_)) => draw_open_dialog(buf, app, &p, area),
+            Some(Overlay::Open(_)) => {
+                let overlay = app.overlay.take();
+                if let Some(Overlay::Open(d)) = &overlay {
+                    draw_open_dialog(buf, app, d, &p, area);
+                }
+                app.overlay = overlay;
+            }
             Some(Overlay::PlaylistName(_, ref what)) if what.is_eq() => {
                 draw_equalizer(buf, app, &p, area);
-                app.hits.push(Hit { rect: area, target: Target::Backdrop });
+                app.drawn.hits.push(Hit { rect: area, target: Target::Backdrop });
                 draw_playlist_name(buf, app, &p, area);
             }
             Some(Overlay::PlaylistName(..)) => draw_playlist_name(buf, app, &p, area),
@@ -167,7 +181,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             None => {}
         }
     }
-    if app.settings.compact && (app.menu_peek || app.menu.as_ref().is_some_and(|m| m.title_index.is_some())) {
+    if app.settings.compact && (app.bars.menu_peek || app.menu.as_ref().is_some_and(|m| m.title_index.is_some())) {
         draw_menu_bar(buf, app, &p, area);
     }
     if app.menu.is_some() {
@@ -179,13 +193,13 @@ fn draw_menu_bar(buf: &mut Buffer, app: &mut App, p: &Palette, area: Rect) {
     let bar = Rect { x: 0, y: 0, width: area.width, height: 1 };
     fill(buf, bar, st(p.fg, p.panel));
     if app.settings.compact {
-        app.hits.push(Hit { rect: bar, target: Target::MenuBar });
+        app.drawn.hits.push(Hit { rect: bar, target: Target::MenuBar });
     }
     let open = app.menu.as_ref().and_then(|m| m.title_index);
     for (i, name) in MENUS.iter().enumerate() {
         let x = menu_title_x(i);
         let rect = Rect { x: x - 1, y: 0, width: name.width() as u16 + 2, height: 1 };
-        let hovered = app.hover == Some(Target::Menu(i)) || app.key_focus == Some(Target::Menu(i));
+        let hovered = app.pointer.hover == Some(Target::Menu(i)) || app.key_focus == Some(Target::Menu(i));
         let style = if open == Some(i) {
             st(p.accent_fg, p.accent)
         } else if hovered {
@@ -195,7 +209,7 @@ fn draw_menu_bar(buf: &mut Buffer, app: &mut App, p: &Palette, area: Rect) {
         };
         fill(buf, rect, style);
         put(buf, x, 0, name, style, rect.width);
-        app.hits.push(Hit { rect, target: Target::Menu(i) });
+        app.drawn.hits.push(Hit { rect, target: Target::Menu(i) });
     }
     let state = match app.status.state {
         State::Playing => "▶ ",
@@ -210,22 +224,14 @@ const TOOLBAR_PATH_ROOM: u16 = 26;
 fn draw_toolbar(buf: &mut Buffer, app: &mut App, p: &Palette, area: Rect, y: u16) {
     let base = st(p.fg, p.bg);
     let nav = |enabled: bool, focused: bool| {
-        if focused {
-            st(p.accent_fg, p.accent)
-        } else {
-            st(if enabled { p.fg } else { p.dim }, p.bg)
-        }
+        if focused { st(p.accent_fg, p.accent) } else { st(if enabled { p.fg } else { p.dim }, p.bg) }
     };
     put(buf, 1, y, "◀", nav(app.in_view() || app.can_go_up(), app.key_focus == Some(Target::Back)), 1);
-    app.hits.push(Hit { rect: Rect { x: 0, y, width: 3, height: 1 }, target: Target::Back });
+    app.drawn.hits.push(Hit { rect: Rect { x: 0, y, width: 3, height: 1 }, target: Target::Back });
     put(buf, 3, y, "▶", nav(app.in_view() || app.can_go_down(), app.key_focus == Some(Target::Forward)), 1);
-    app.hits.push(Hit { rect: Rect { x: 3, y, width: 2, height: 1 }, target: Target::Forward });
+    app.drawn.hits.push(Hit { rect: Rect { x: 3, y, width: 2, height: 1 }, target: Target::Forward });
 
-    let buttons: [(&str, &str, Target); 3] = [
-        ("≋ EQ", "≋", Target::EqBadge),
-        ("⇄ Shuffle", "⇄", Target::ToolShuffle),
-        ("★ Pin Folder", "★", Target::ToolPin),
-    ];
+    let buttons: [(&str, &str, Target); 3] = [("≋ EQ", "≋", Target::EqBadge), ("⇄ Shuffle", "⇄", Target::ToolShuffle), ("★ Pin Folder", "★", Target::ToolPin)];
     let full: u16 = buttons.iter().map(|(label, _, _)| label.width() as u16 + 3).sum();
     let compact = area.width.saturating_sub(1) < full + TOOLBAR_PATH_ROOM;
     let mut right = area.width - 1;
@@ -237,31 +243,26 @@ fn draw_toolbar(buf: &mut Buffer, app: &mut App, p: &Palette, area: Rect, y: u16
             break;
         }
         let x = right - w;
-        let hovered = app.hover.as_ref() == Some(target) || app.key_focus.as_ref() == Some(target);
-        let style = if hovered {
-            st(p.accent_fg, p.accent)
-        } else {
-            st(p.fg, p.bg)
-        };
+        let hovered = app.pointer.hover.as_ref() == Some(target) || app.key_focus.as_ref() == Some(target);
+        let style = if hovered { st(p.accent_fg, p.accent) } else { st(p.fg, p.bg) };
         put(buf, x, y, &text, style, w);
         button_rects.push(Hit { rect: Rect { x, y, width: w, height: 1 }, target: target.clone() });
         right = x.saturating_sub(1);
     }
 
-    if app.in_view() {
-        let name = if app.queue_view.is_some() {
-            "Queue"
-        } else if app.library.is_some() {
-            "Library"
-        } else {
-            "Playlists"
-        };
+    let view_name = match app.view {
+        View::Queue(_) => Some("Queue"),
+        View::Library(_) => Some("Library"),
+        View::Playlists(_) => Some("Playlists"),
+        View::Folders => None,
+    };
+    if let Some(name) = view_name {
         put(buf, 6, y, name, base.add_modifier(Modifier::BOLD), right.saturating_sub(7));
-        app.hits.extend(button_rects);
+        app.drawn.hits.extend(button_rects);
         return;
     }
-    let mut segs: Vec<(Cow<str>, &Path)> = vec![(fsx::contract_tilde_path(&app.root), app.root.as_path())];
-    for c in app.levels.iter().take(app.focus + 1).skip(1) {
+    let mut segs: Vec<(Cow<str>, &Path)> = vec![(fsx::contract_tilde_path(&app.folders.root), app.folders.root.as_path())];
+    for c in app.folders.levels.iter().take(app.folders.focus + 1).skip(1) {
         segs.push((crate::app::short_name_cow(&c.dir), c.dir.as_path()));
     }
     let avail = right.saturating_sub(7);
@@ -273,16 +274,16 @@ fn draw_toolbar(buf: &mut Buffer, app: &mut App, p: &Palette, area: Rect, y: u16
     let mut x = 6;
     if start > 0 {
         let hidden = segs[start - 1].1;
-        let hovered = matches!(&app.hover, Some(Target::Crumb(h)) if h.as_path() == hidden);
+        let hovered = matches!(&app.pointer.hover, Some(Target::Crumb(h)) if h.as_path() == hidden);
         let style = if hovered { st(p.accent_fg, p.accent) } else { st(p.dim, p.bg) };
         let w = put(buf, x, y, "… ›", style, 3);
-        app.hits.push(Hit { rect: Rect { x, y, width: w, height: 1 }, target: Target::Crumb(hidden.to_path_buf()) });
+        app.drawn.hits.push(Hit { rect: Rect { x, y, width: w, height: 1 }, target: Target::Crumb(hidden.to_path_buf()) });
         x += w;
         x += put(buf, x, y, " ", st(p.dim, p.bg), 1);
     }
     for (i, (name, path)) in segs.iter().enumerate().skip(start) {
         let last = i == segs.len() - 1;
-        let hovered = matches!(&app.hover, Some(Target::Crumb(h)) if h.as_path() == *path);
+        let hovered = matches!(&app.pointer.hover, Some(Target::Crumb(h)) if h.as_path() == *path);
         let style = if hovered {
             st(p.accent_fg, p.accent)
         } else if last {
@@ -291,36 +292,30 @@ fn draw_toolbar(buf: &mut Buffer, app: &mut App, p: &Palette, area: Rect, y: u16
             st(p.folder, p.bg)
         };
         let w = put(buf, x, y, name, style, right.saturating_sub(x));
-        app.hits.push(Hit { rect: Rect { x, y, width: w, height: 1 }, target: Target::Crumb(path.to_path_buf()) });
+        app.drawn.hits.push(Hit { rect: Rect { x, y, width: w, height: 1 }, target: Target::Crumb(path.to_path_buf()) });
         x += w;
         if !last {
             x += put(buf, x, y, " › ", st(p.dim, p.bg), 3);
         }
     }
-    app.hits.extend(button_rects);
+    app.drawn.hits.extend(button_rects);
 }
 
 fn draw_columns(buf: &mut Buffer, app: &mut App, p: &Palette, area: Rect) {
-    if app.queue_view.is_some() {
-        draw_queue(buf, app, p, area);
-        return;
+    match app.view {
+        View::Queue(_) => return draw_queue(buf, app, p, area),
+        View::Library(_) => return draw_library(buf, app, p, area),
+        View::Playlists(_) => return draw_playlists(buf, app, p, area),
+        View::Folders => {}
     }
-    if app.library.is_some() {
-        draw_library(buf, app, p, area);
-        return;
-    }
-    if app.playlists.is_some() {
-        draw_playlists(buf, app, p, area);
-        return;
-    }
-    let max_cols = if area.width < 40 || app.solo { 1 } else { 2 };
-    let len = app.levels.len();
-    let end = if app.solo { app.focus + 1 } else { len.min(app.focus + 2).max(app.focus + 1) };
+    let max_cols = if area.width < 40 || app.solo.on { 1 } else { 2 };
+    let len = app.folders.levels.len();
+    let end = if app.solo.on { app.folders.focus + 1 } else { len.min(app.folders.focus + 2).max(app.folders.focus + 1) };
     let start = end.saturating_sub(max_cols);
     let shown = start..end;
     let n = shown.len().max(1) as u16;
     let widths = if n == 2 { pane_widths(area.width, &[app.settings.folder_split]) } else { vec![area.width] };
-    app.column_height = area.height.saturating_sub(2) as usize;
+    app.drawn.column_height = area.height.saturating_sub(2) as usize;
     let playing = app.status.current();
     let mut label = String::new();
     let mut x = area.x;
@@ -330,8 +325,8 @@ fn draw_columns(buf: &mut Buffer, app: &mut App, p: &Palette, area: Rect) {
         let w = widths[k];
         x += if k > 0 { widths[k - 1] } else { 0 };
         let rect = Rect { x, y: area.y, width: w, height: area.height };
-        let focused = ci == app.focus;
-        let col = &app.levels[ci];
+        let focused = ci == app.folders.focus;
+        let col = &app.folders.levels[ci];
         let mut title = if ci == 0 { fsx::contract_tilde_path(&col.dir) } else { crate::app::short_name_cow(&col.dir) };
         if !col.marks.is_empty() {
             title = Cow::Owned(format!("{title}{}", ticked_note(col.marks.len())));
@@ -339,7 +334,7 @@ fn draw_columns(buf: &mut Buffer, app: &mut App, p: &Palette, area: Rect) {
         let border = if focused { st(p.accent, p.bg) } else { st(p.frame, p.bg) };
         let title_style = if focused { st(p.accent, p.bg).add_modifier(Modifier::BOLD) } else { st(p.dim, p.bg) };
         pane_box(buf, app.settings.compact, rect, border, &title, title_style);
-        app.hits.push(Hit { rect, target: Target::Column(ci) });
+        app.drawn.hits.push(Hit { rect, target: Target::Column(ci) });
 
         let inner = Rect { x: x + 1, y: area.y + 1, width: w.saturating_sub(2), height: area.height.saturating_sub(2) };
         if col.entries.is_empty() {
@@ -368,7 +363,7 @@ fn draw_columns(buf: &mut Buffer, app: &mut App, p: &Palette, area: Rect) {
             if e.kind == Kind::Folder && inner.width > 2 {
                 put(buf, inner.x + inner.width - 2, y, "›", style, 1);
             }
-            app.hits.push(Hit { rect: row_rect, target: Target::Row { col: ci, row: idx } });
+            app.drawn.hits.push(Hit { rect: row_rect, target: Target::Row { col: ci, row: idx } });
             ticks.push((inner.x, y, TickRow::Folder { col: ci, row: idx }, style));
         }
         if !app.settings.compact && col.entries.len() > rows && rows > 0 {
@@ -393,8 +388,8 @@ fn scroll_mark(buf: &mut Buffer, x: u16, y: u16, rows: usize, total: usize, offs
 }
 
 fn draw_playlists(buf: &mut Buffer, app: &mut App, p: &Palette, area: Rect) {
-    let Some(v) = app.playlists.as_ref() else { return };
-    app.column_height = area.height.saturating_sub(2) as usize;
+    let Some(v) = app.view.playlists() else { return };
+    app.drawn.column_height = area.height.saturating_sub(2) as usize;
     let panes: &[usize] = if area.width < 40 { if v.on_songs { &[1] } else { &[0] } } else { &[0, 1] };
     let n = panes.len() as u16;
     let widths = if n == 2 { pane_widths(area.width, &[app.settings.playlist_split]) } else { vec![area.width] };
@@ -419,7 +414,7 @@ fn draw_playlists(buf: &mut Buffer, app: &mut App, p: &Palette, area: Rect) {
             }
         };
         pane_box(buf, app.settings.compact, rect, border, &title, title_style);
-        app.hits.push(Hit { rect, target: Target::PlaylistPane(pane) });
+        app.drawn.hits.push(Hit { rect, target: Target::PlaylistPane(pane) });
 
         let inner = Rect { x: x + 1, y: area.y + 1, width: w.saturating_sub(2), height: area.height.saturating_sub(2) };
         let rows = inner.height as usize;
@@ -443,7 +438,7 @@ fn draw_playlists(buf: &mut Buffer, app: &mut App, p: &Palette, area: Rect) {
             let song = if pane == 1 { Some(&v.songs[idx]) } else { None };
             let is_playing = song.is_some_and(|s| playing == Some(s));
             let target = if pane == 0 { Target::PlaylistRow(idx) } else { Target::PlaylistSong(idx) };
-            let hovered = app.hover.as_ref() == Some(&target) || (pane == 1 && row_hovered(app, TickRow::Playlist(idx)));
+            let hovered = app.pointer.hover.as_ref() == Some(&target) || (pane == 1 && row_hovered(app, TickRow::Playlist(idx)));
             let bg = if hovered { p.hover_bg } else { p.bg };
             let normal = if pane == 0 { p.folder } else { p.fg };
             let style = row_style(p, bg, normal, is_selected, focused, is_playing);
@@ -454,7 +449,7 @@ fn draw_playlists(buf: &mut Buffer, app: &mut App, p: &Palette, area: Rect) {
                 None => Cow::Borrowed(v.names[idx].as_str()),
             };
             put(buf, inner.x, y, &format!("{marker}{name}"), style, inner.width);
-            app.hits.push(Hit { rect: row_rect, target });
+            app.drawn.hits.push(Hit { rect: row_rect, target });
             if pane == 1 {
                 ticks.push((inner.x, y, TickRow::Playlist(idx), style));
             }
@@ -472,114 +467,105 @@ fn draw_playlists(buf: &mut Buffer, app: &mut App, p: &Palette, area: Rect) {
 }
 
 fn draw_library(buf: &mut Buffer, app: &mut App, p: &Palette, area: Rect) {
-    let Some(v) = app.library.as_ref() else { return };
-    app.column_height = area.height.saturating_sub(2) as usize;
-    if v.focus == library::SONGS {
-        draw_library_songs(buf, app, p, area);
-        return;
-    }
+    let Some(v) = app.view.library() else { return };
+    app.drawn.column_height = area.height.saturating_sub(2) as usize;
     let focus = v.focus;
-    let shown_cols: usize = if area.width >= 60 {
-        3
-    } else if area.width >= 40 {
-        2
-    } else {
-        1
+    if focus == library::SONGS {
+        return draw_library_songs(buf, app, p, area);
+    }
+    let shown: usize = match area.width {
+        60.. => 3,
+        40.. => 2,
+        _ => 1,
     };
-    let start = (focus + 1).saturating_sub(shown_cols).min(3 - shown_cols);
-    let widths = if shown_cols == 3 { pane_widths(area.width, &app.settings.library_split) } else { pane_widths(area.width, &[500; 2][..shown_cols - 1]) };
-    let playing_text = |v: &library::View| -> String {
-        let (done, total) = v.progress.get();
-        if total == 0 {
-            "looking for songs…".to_string()
-        } else {
-            format!("{done} of {total} songs")
-        }
-    };
-
-    for (k, c) in (start..start + shown_cols).enumerate() {
-        let x = area.x + widths[..k].iter().sum::<u16>();
-        let w = widths[k];
-        let rect = Rect { x, y: area.y, width: w, height: area.height };
+    let start = (focus + 1).saturating_sub(shown).min(3 - shown);
+    let widths = if shown == 3 { pane_widths(area.width, &app.settings.library_split) } else { pane_widths(area.width, &[500; 2][..shown - 1]) };
+    let note = library_note(app);
+    let mut x = area.x;
+    for (c, &w) in (start..).zip(&widths) {
+        let rect = Rect { x, width: w, ..area };
+        x += w;
         let focused = c == focus;
         let border = if focused { st(p.accent, p.bg) } else { st(p.frame, p.bg) };
         let title_style = if focused { st(p.accent, p.bg).add_modifier(Modifier::BOLD) } else { st(p.dim, p.bg) };
         pane_box(buf, app.settings.compact, rect, border, ["Genre", "Artist", "Album"][c], title_style);
-        app.hits.push(Hit { rect, target: Target::LibraryPane(c) });
-
-        let Some(v) = app.library.as_ref() else { return };
-        let inner = Rect { x: x + 1, y: area.y + 1, width: w.saturating_sub(2), height: area.height.saturating_sub(2) };
-        let dim = st(p.dim, p.bg);
-        if v.reading() {
-            if c == 0 || shown_cols == 1 {
-                put(buf, inner.x + 1, inner.y, "Reading your music…", dim, inner.width.saturating_sub(1));
-                put(buf, inner.x + 1, inner.y + 1, &playing_text(v), dim, inner.width.saturating_sub(1));
-            }
+        app.drawn.hits.push(Hit { rect, target: Target::LibraryPane(c) });
+        let Some((first, second)) = &note else {
+            draw_library_column(buf, app, p, c, rect, border);
             continue;
-        }
-        if v.index().is_some_and(|ix| ix.tracks.is_empty()) {
-            if c == 0 || shown_cols == 1 {
-                put(buf, inner.x + 1, inner.y, "No songs found", dim, inner.width.saturating_sub(1));
-                put(buf, inner.x + 1, inner.y + 1, &format!("in {}", fsx::contract_tilde_path(v.root())), dim, inner.width.saturating_sub(1));
-            }
-            continue;
-        }
-        let col = &v.cols[c];
-        let rows = inner.height as usize;
-        let show_artist = c == 2 && v.cols[1].id_is_all();
-        let playing_album = app.status.current().and_then(|cur| v.locate(cur));
-        for (r, idx) in (col.offset..col.rows.len()).take(rows).enumerate() {
-            let row = &col.rows[idx];
-            let y = inner.y + r as u16;
-            let row_rect = Rect { x: inner.x, y, width: inner.width, height: 1 };
-            let target = Target::LibraryRow { col: c, row: idx };
-            let selected = idx == col.selected;
-            let bg = if app.hover.as_ref() == Some(&target) { p.hover_bg } else { p.bg };
-            let is_playing = playing_album.is_some_and(|(g, a, b)| row.id.is_some_and(|id| id == [g, a, b][c]));
-            let style = row_style(p, bg, p.folder, selected, focused, is_playing);
-            let dim_style = st(p.dim, bg);
-            fill(buf, row_rect, style);
-
-            let arrow = c == 2 && inner.width >= 12;
-            let right_edge = inner.x + inner.width - if arrow { 3 } else { 1 };
-            let side = if show_artist && row.id.is_some() { row.by.clone() } else { row.count.to_string() };
-            let avail = right_edge.saturating_sub(inner.x + 2);
-            let (name_full, side_full) = (row.name.width() as u16, side.width() as u16);
-            let mut side_w = if name_full + 1 + side_full <= avail {
-                side_full
-            } else {
-                side_full.min((avail / 3).max(avail.saturating_sub(name_full + 1)))
-            };
-            if avail.saturating_sub(side_w + 1) < 8 {
-                side_w = 0;
-            }
-            let name_w = avail.saturating_sub(if side_w > 0 { side_w + 1 } else { 0 });
-            let marker = if is_playing { "▶ " } else { "  " };
-            put(buf, inner.x, y, &format!("{marker}{}", row.name), style, name_w + 2);
-            if side_w > 0 {
-                put(buf, right_edge - side_w, y, &side, dim_style, side_w);
-            }
-            if arrow {
-                put(buf, inner.x + inner.width - 2, y, "▸", dim_style, 1);
-            }
-            app.hits.push(Hit { rect: row_rect, target });
-            if arrow {
-                app.hits.push(Hit { rect: Rect { x: inner.x + inner.width - 3, y, width: 3, height: 1 }, target: Target::LibraryOpen(idx) });
-            }
-        }
-        if !app.settings.compact {
-            scroll_mark(buf, x + w - 1, inner.y, rows, col.rows.len(), col.offset, border);
+        };
+        if c == 0 || shown == 1 {
+            let dim = st(p.dim, p.bg);
+            put(buf, rect.x + 2, rect.y + 1, first, dim, w.saturating_sub(3));
+            put(buf, rect.x + 2, rect.y + 2, second, dim, w.saturating_sub(3));
         }
     }
-    if shown_cols == 3 {
+    if shown == 3 {
         for i in 0..2 {
             divider_between(buf, app, p, Divider::Library(i), area, area.x + widths[..=i].iter().sum::<u16>());
         }
     }
 }
 
+fn library_note(app: &App) -> Option<(String, String)> {
+    let v = app.view.library()?;
+    if v.reading() {
+        let progress = match v.progress() {
+            (_, 0) => "looking for songs…".to_string(),
+            (done, total) => format!("{done} of {total} songs"),
+        };
+        return Some(("Reading your music…".into(), progress));
+    }
+    let empty = v.index().is_some_and(|ix| ix.tracks.is_empty());
+    empty.then(|| ("No songs found".into(), format!("in {}", fsx::contract_tilde_path(v.root()))))
+}
+
+fn draw_library_column(buf: &mut Buffer, app: &mut App, p: &Palette, c: usize, rect: Rect, border: Style) {
+    let App { view: View::Library(v), pointer, drawn, status, settings, .. } = app else { return };
+    let col = &v.cols[c];
+    let inner = Rect { x: rect.x + 1, y: rect.y + 1, width: rect.width.saturating_sub(2), height: rect.height.saturating_sub(2) };
+    let rows = inner.height as usize;
+    let focused = c == v.focus;
+    let show_artist = c == 2 && v.cols[1].id_is_all();
+    let playing = status.current().and_then(|cur| v.locate(cur)).map(|(genre, artist, album)| [genre, artist, album][c]);
+    let arrow = c == 2 && inner.width >= 12;
+    let right_edge = inner.x + inner.width - if arrow { 3 } else { 1 };
+    let avail = right_edge.saturating_sub(inner.x + 2);
+    for (y, idx) in (inner.y..).zip((col.offset..col.rows.len()).take(rows)) {
+        let row = &col.rows[idx];
+        let row_rect = Rect { y, height: 1, ..inner };
+        let target = Target::LibraryRow { col: c, row: idx };
+        let bg = if pointer.hover.as_ref() == Some(&target) { p.hover_bg } else { p.bg };
+        let is_playing = row.id.is_some() && row.id == playing;
+        let style = row_style(p, bg, p.folder, idx == col.selected, focused, is_playing);
+        let dim_style = st(p.dim, bg);
+        fill(buf, row_rect, style);
+
+        let side = if show_artist && row.id.is_some() { row.by.clone() } else { row.count.to_string() };
+        let (name_full, side_full) = (row.name.width() as u16, side.width() as u16);
+        let mut side_w = if name_full + 1 + side_full <= avail { side_full } else { side_full.min((avail / 3).max(avail.saturating_sub(name_full + 1))) };
+        if avail.saturating_sub(side_w + 1) < 8 {
+            side_w = 0;
+        }
+        let name_w = avail.saturating_sub(if side_w > 0 { side_w + 1 } else { 0 });
+        let marker = if is_playing { "▶ " } else { "  " };
+        put(buf, inner.x, y, &format!("{marker}{}", row.name), style, name_w + 2);
+        if side_w > 0 {
+            put(buf, right_edge - side_w, y, &side, dim_style, side_w);
+        }
+        drawn.hits.push(Hit { rect: row_rect, target });
+        if arrow {
+            put(buf, inner.x + inner.width - 2, y, "▸", dim_style, 1);
+            drawn.hits.push(Hit { rect: Rect { x: inner.x + inner.width - 3, y, width: 3, height: 1 }, target: Target::LibraryOpen(idx) });
+        }
+    }
+    if !settings.compact {
+        scroll_mark(buf, rect.x + rect.width - 1, inner.y, rows, col.rows.len(), col.offset, border);
+    }
+}
+
 fn draw_library_songs(buf: &mut Buffer, app: &mut App, p: &Palette, area: Rect) {
-    let Some(v) = app.library.as_ref() else { return };
+    let Some(v) = app.view.library() else { return };
     let Some(ix) = v.index() else { return };
     let ix = ix.clone();
     let title = match v.songs.len() {
@@ -587,7 +573,7 @@ fn draw_library_songs(buf: &mut Buffer, app: &mut App, p: &Palette, area: Rect) 
         n => format!("{} · {n} songs{}", v.songs_title(), ticked_note(v.song_marks.len())),
     };
     pane_box(buf, app.settings.compact, area, st(p.accent, p.bg), &title, st(p.accent, p.bg).add_modifier(Modifier::BOLD));
-    app.hits.push(Hit { rect: area, target: Target::LibraryPane(library::SONGS) });
+    app.drawn.hits.push(Hit { rect: area, target: Target::LibraryPane(library::SONGS) });
     let inner = Rect { x: area.x + 1, y: area.y + 1, width: area.width.saturating_sub(2), height: area.height.saturating_sub(2) };
     if v.songs.is_empty() {
         put(buf, inner.x + 1, inner.y, "No songs", st(p.dim, p.bg), inner.width.saturating_sub(1));
@@ -619,14 +605,15 @@ fn draw_library_songs(buf: &mut Buffer, app: &mut App, p: &Palette, area: Rect) 
         };
         let lead = (marker.width() + number.width()) as u16;
         let room = inner.width.saturating_sub(lead + 2);
-        let side_w = if room < 30 { 0 } else { (side.width() as u16).min(inner.width * 2 / 5).min(room.saturating_sub(t.title.width() as u16).max(inner.width / 5)) };
+        let side_w =
+            if room < 30 { 0 } else { (side.width() as u16).min(inner.width * 2 / 5).min(room.saturating_sub(t.title.width() as u16).max(inner.width / 5)) };
         let title_w = room.saturating_sub(if side_w > 0 { side_w + 2 } else { 0 });
         put(buf, inner.x, y, &format!("{marker}{number}"), dim_style, lead);
         put(buf, inner.x + lead, y, &t.title, style, title_w);
         if side_w > 0 {
             put(buf, inner.x + inner.width - 1 - side_w, y, &side, dim_style, side_w);
         }
-        app.hits.push(Hit { rect: row_rect, target });
+        app.drawn.hits.push(Hit { rect: row_rect, target });
         ticks.push((inner.x, y, TickRow::Library(idx), style));
     }
     let total = v.songs.len();
@@ -639,9 +626,9 @@ fn draw_library_songs(buf: &mut Buffer, app: &mut App, p: &Palette, area: Rect) 
 }
 
 fn draw_queue(buf: &mut Buffer, app: &mut App, p: &Palette, area: Rect) {
-    let Some(v) = app.queue_view.as_ref() else { return };
+    let Some(v) = app.view.queue() else { return };
     let (selected, offset) = (v.selected, v.offset);
-    app.column_height = area.height.saturating_sub(2) as usize;
+    app.drawn.column_height = area.height.saturating_sub(2) as usize;
     let queue = app.status.queue.clone();
     let playing = app.status.playing_index();
     let ticked = ticked_note(v.marks.len());
@@ -651,7 +638,7 @@ fn draw_queue(buf: &mut Buffer, app: &mut App, p: &Palette, area: Rect) {
         n => format!("Queue · {n} songs{ticked}"),
     };
     pane_box(buf, app.settings.compact, area, st(p.accent, p.bg), &title, st(p.accent, p.bg).add_modifier(Modifier::BOLD));
-    app.hits.push(Hit { rect: area, target: Target::QueuePane });
+    app.drawn.hits.push(Hit { rect: area, target: Target::QueuePane });
 
     let inner = Rect { x: area.x + 1, y: area.y + 1, width: area.width.saturating_sub(2), height: area.height.saturating_sub(2) };
     if queue.is_empty() {
@@ -674,7 +661,7 @@ fn draw_queue(buf: &mut Buffer, app: &mut App, p: &Palette, area: Rect) {
         let marker = if is_playing { "▶ " } else { "  " };
         let text = format!("{marker}{}", fsx::title_cow(&queue[idx]));
         put(buf, inner.x, y, &text, style, inner.width);
-        app.hits.push(Hit { rect: row_rect, target });
+        app.drawn.hits.push(Hit { rect: row_rect, target });
         tick_cell(buf, app, p, inner.x, y, TickRow::Queue(idx), style);
     }
     if !app.settings.compact {
@@ -771,22 +758,18 @@ fn tick_cell(buf: &mut Buffer, app: &mut App, p: &Palette, x: u16, y: u16, t: Ti
     let target = Target::Tick(t);
     if app.is_ticked(t) {
         buf[(x, y)].set_symbol("✓").set_style(row_style.fg(p.accent).add_modifier(Modifier::BOLD));
-    } else if app.hover.as_ref() == Some(&target) {
+    } else if app.pointer.hover.as_ref() == Some(&target) {
         buf[(x, y)].set_symbol("✓").set_style(row_style.fg(p.dim));
     }
-    app.hits.push(Hit { rect: Rect { x, y, width: 2, height: 1 }, target });
+    app.drawn.hits.push(Hit { rect: Rect { x, y, width: 2, height: 1 }, target });
 }
 
 fn row_hovered(app: &App, t: TickRow) -> bool {
-    app.hover.as_ref().is_some_and(|h| *h == t.row_target() || *h == Target::Tick(t))
+    app.pointer.hover.as_ref().is_some_and(|h| *h == t.row_target() || *h == Target::Tick(t))
 }
 
 fn ticked_note(n: usize) -> String {
-    if n == 0 {
-        String::new()
-    } else {
-        format!(" · {n} ticked")
-    }
+    if n == 0 { String::new() } else { format!(" · {n} ticked") }
 }
 
 pub const MIN_PANE_W: u16 = 12;
@@ -830,17 +813,17 @@ fn divider_between(buf: &mut Buffer, app: &mut App, p: &Palette, d: Divider, are
     if edge == 0 || area.height == 0 {
         return;
     }
-    app.dividers.push((d, edge));
+    app.drawn.dividers.push((d, edge));
     divider_edge(buf, app, p, d, Rect { x: edge - 1, y: area.y, width: 2, height: area.height });
 }
 
 fn divider_edge(buf: &mut Buffer, app: &mut App, p: &Palette, d: Divider, rect: Rect) {
     if d == Divider::Visual {
-        app.dividers.push((d, rect.y));
+        app.drawn.dividers.push((d, rect.y));
     }
-    app.hits.push(Hit { rect, target: Target::Divider(d) });
+    app.drawn.hits.push(Hit { rect, target: Target::Divider(d) });
     let t = Some(Target::Divider(d));
-    if (app.hover == t || app.drag == t) && app.settings.compact {
+    if (app.pointer.hover == t || app.pointer.drag == t) && app.settings.compact {
         let blank = |buf: &Buffer, x: u16, y: u16| buf[(x, y)].symbol() == " ";
         if rect.width == 2 {
             for y in rect.y..rect.y + rect.height {
@@ -857,7 +840,7 @@ fn divider_edge(buf: &mut Buffer, app: &mut App, p: &Palette, d: Divider, rect: 
             }
         }
     }
-    if app.hover == t || app.drag == t {
+    if app.pointer.hover == t || app.pointer.drag == t {
         for y in rect.y..rect.y + rect.height {
             for x in rect.x..rect.x + rect.width {
                 let cell = &mut buf[(x, y)];
@@ -998,8 +981,7 @@ fn place_labels(columns: usize, cw: u16, x0: u16, rate: u32) -> Vec<(usize, u16)
         .collect();
     loop {
         let ideals: Vec<(i32, i32)> = labels.iter().map(|l| (l.ideal, l.width)).collect();
-        let starts = spread(&ideals, x0, end)
-            .filter(|starts| labels.iter().zip(starts).all(|(l, &s)| s < l.bar + cw && s + l.width > l.bar));
+        let starts = spread(&ideals, x0, end).filter(|starts| labels.iter().zip(starts).all(|(l, &s)| s < l.bar + cw && s + l.width > l.bar));
         if let Some(starts) = starts {
             return labels.iter().zip(starts).map(|(l, s)| (l.index, s as u16)).collect();
         }
@@ -1060,11 +1042,11 @@ fn draw_analyzer(buf: &mut Buffer, app: &mut App, p: &Palette, area: Rect) {
     let x0 = area.x + (area.width - total) / 2;
     let now = std::time::Instant::now();
     let hold = app.viz_hold();
-    let analyzer = app.visuals.spectrum();
+    let analyzer = app.viz.visuals.spectrum();
     if hold {
         analyzer.hold(now);
     }
-    let lit = analyzer.update(&app.tap, n as usize, segs, now);
+    let lit = analyzer.update(&app.viz.tap, n as usize, segs, now);
     for (c, &on) in lit.iter().enumerate() {
         let x = x0 + c as u16 * (cw + 1);
         for s in 0..segs {
@@ -1080,11 +1062,11 @@ fn draw_analyzer(buf: &mut Buffer, app: &mut App, p: &Palette, area: Rect) {
     }
 
     let label_y = area.y + segs;
-    let key = (n as usize, cw, x0, app.tap.rate());
-    if app.label_cache.as_ref().map(|c| c.0) != Some(key) {
-        app.label_cache = Some((key, place_labels(key.0, cw, x0, key.3)));
+    let key = (n as usize, cw, x0, app.viz.tap.rate());
+    if app.viz.labels.as_ref().map(|c| c.0) != Some(key) {
+        app.viz.labels = Some((key, place_labels(key.0, cw, x0, key.3)));
     }
-    if let Some((_, labels)) = &app.label_cache {
+    if let Some((_, labels)) = &app.viz.labels {
         for &(i, start) in labels {
             let text = FREQ_LABELS[i].1;
             put(buf, start, label_y, text, st(colors.label, glass), text.chars().count() as u16);
@@ -1095,22 +1077,22 @@ fn draw_analyzer(buf: &mut Buffer, app: &mut App, p: &Palette, area: Rect) {
 fn draw_picture(buf: &mut Buffer, app: &mut App, visual: Visual, area: Rect) {
     let (theme, seed, hold) = (app.theme, app.trace_seed(), app.viz_hold());
     let now = std::time::Instant::now();
-    let picture = app.visuals.picture(visual);
+    let picture = app.viz.visuals.picture(visual);
     picture.use_theme(theme);
     if hold {
         picture.hold(now);
     }
-    picture.update(&app.tap, area.width as usize, area.height, seed, now);
+    picture.update(&app.viz.tap, area.width as usize, area.height, seed, now);
     picture.paint(buf, area);
 }
 
 fn draw_scope(buf: &mut Buffer, app: &mut App, area: Rect, mode: crate::scopes::Mode) {
     let (theme, frozen) = (app.theme, app.viz_hold());
-    let scopes = app.visuals.scopes();
+    let scopes = app.viz.visuals.scopes();
     scopes.use_theme(theme, || THEMES[theme].scope_colors());
-    scopes.update(&app.tap, frozen, std::time::Instant::now());
+    scopes.update(&app.viz.tap, frozen, std::time::Instant::now());
     scopes.paint(buf, area, mode);
-    app.hits.push(Hit { rect: area, target: Target::Scope });
+    app.drawn.hits.push(Hit { rect: area, target: Target::Scope });
 }
 
 pub const TRANSPORT_H: u16 = 5;
@@ -1142,17 +1124,12 @@ fn draw_transport(buf: &mut Buffer, app: &mut App, p: &Palette, area: Rect) {
     let button = |hovered: bool| if hovered { st(p.accent_fg, p.accent) } else { st(p.fg, p.panel) };
 
     let toggle_label = "  ▶  ";
-    let controls: [(String, Target, u16, u16); 3] = [
-        (" |◀ ".to_string(), Target::Prev, 1, 4),
-        (toggle_label.to_string(), Target::Toggle, 6, 5),
-        (" ▶| ".to_string(), Target::Next, 12, 4),
-    ];
+    let controls: [(String, Target, u16, u16); 3] =
+        [(" |◀ ".to_string(), Target::Prev, 1, 4), (toggle_label.to_string(), Target::Toggle, 6, 5), (" ▶| ".to_string(), Target::Next, 12, 4)];
     for (label, t, cx, w) in controls {
-        let hovered = app.hover.as_ref() == Some(&t)
-            || app.key_focus.as_ref() == Some(&t)
-            || (t == Target::Toggle && s.state == State::Paused);
+        let hovered = app.pointer.hover.as_ref() == Some(&t) || app.key_focus.as_ref() == Some(&t) || (t == Target::Toggle && s.state == State::Paused);
         put(buf, cx, y0, &label, button(hovered), w);
-        app.hits.push(Hit { rect: Rect { x: cx, y: y0, width: w, height: 1 }, target: t });
+        app.drawn.hits.push(Hit { rect: Rect { x: cx, y: y0, width: w, height: 1 }, target: t });
     }
     let x = 17;
 
@@ -1165,8 +1142,8 @@ fn draw_transport(buf: &mut Buffer, app: &mut App, p: &Palette, area: Rect) {
     draw_slider(buf, bar_x, y0, bar_w, vol, p);
     put(buf, bar_x - 4, y0, "vol", st(p.dim, p.panel), 3);
     let eq_x = bar_x - 5;
-    app.volume_rect = Rect { x: bar_x, y: y0, width: bar_w, height: 1 };
-    app.hits.push(Hit { rect: Rect { x: bar_x - 4, y: y0, width: bar_w + 4, height: 1 }, target: Target::Volume });
+    app.drawn.volume = Rect { x: bar_x, y: y0, width: bar_w, height: 1 };
+    app.drawn.hits.push(Hit { rect: Rect { x: bar_x - 4, y: y0, width: bar_w + 4, height: 1 }, target: Target::Volume });
 
     let title = if s.state == State::Stopped {
         "double-click a folder or song to play".to_string()
@@ -1198,7 +1175,7 @@ fn draw_transport(buf: &mut Buffer, app: &mut App, p: &Palette, area: Rect) {
         put(buf, tx, y0, &title, title_style, tw);
     }
 
-    let pos = app.drag_seek.unwrap_or(s.position);
+    let pos = app.pointer.drag_seek.unwrap_or(s.position);
     let dur = s.duration;
     let left = format!(" {} ", fsx::fmt_time(pos));
     let lw = put(buf, 1, y1, &left, st(p.fg, p.panel), 10);
@@ -1225,8 +1202,8 @@ fn draw_transport(buf: &mut Buffer, app: &mut App, p: &Palette, area: Rect) {
         };
         buf[(i, y1)].set_symbol(sym).set_style(st(color, p.panel));
     }
-    app.seek_rect = bar;
-    app.hits.push(Hit { rect: bar, target: Target::Seek });
+    app.drawn.seek = bar;
+    app.drawn.hits.push(Hit { rect: bar, target: Target::Seek });
 }
 
 pub fn menu_rect(menu: &OpenMenu, area: Rect) -> Rect {
@@ -1253,26 +1230,20 @@ pub fn menu_rect(menu: &OpenMenu, area: Rect) -> Rect {
 }
 
 fn draw_menu(buf: &mut Buffer, app: &mut App, p: &Palette, area: Rect) {
-    let Some(menu) = app.menu.as_ref() else { return };
+    let App { menu: Some(menu), drawn: Drawn { hits, .. }, .. } = app else { return };
     let key_w = menu.items.iter().map(|i| i.shortcut.width()).max().unwrap_or(0) as u16;
     let rect = menu_rect(menu, area);
     fill(buf, rect, st(p.fg, p.panel));
     frame_box(buf, rect, st(p.raised, p.panel), "", st(p.fg, p.panel));
-    app.hits.push(Hit { rect, target: Target::Overlay });
-    let items = menu.items.clone();
+    hits.push(Hit { rect, target: Target::Overlay });
+    let items = &menu.items;
     let hover = menu.hover;
     let rows = rect.height.saturating_sub(2) as usize;
     let mut offset = menu.offset.min(items.len().saturating_sub(rows));
-    if let Some(h) = hover {
-        if h < offset {
-            offset = h;
-        } else if rows > 0 && h >= offset + rows {
-            offset = h + 1 - rows;
-        }
+    if let Some(row) = hover {
+        offset = scroll::to_show(row, offset, rows);
     }
-    if let Some(m) = app.menu.as_mut() {
-        m.offset = offset;
-    }
+    menu.offset = offset;
     if offset > 0 {
         put(buf, rect.x + rect.width - 3, rect.y, "▲", st(p.accent, p.panel), 1);
     }
@@ -1316,7 +1287,7 @@ fn draw_menu(buf: &mut Buffer, app: &mut App, p: &Palette, area: Rect) {
             put_right(buf, row.x + row.width - 1, y, item.shortcut, if hover == Some(i) { style } else { st(p.dim, p.panel) });
         }
         if enabled {
-            app.hits.push(Hit { rect: row, target: Target::MenuItem(i) });
+            hits.push(Hit { rect: row, target: Target::MenuItem(i) });
         }
     }
 }
@@ -1331,20 +1302,20 @@ fn centered(area: Rect, w: u16, h: u16) -> Rect {
 fn dialog(buf: &mut Buffer, app: &mut App, p: &Palette, rect: Rect, title: &str) {
     fill(buf, rect, st(p.fg, p.panel));
     frame_box(buf, rect, st(p.accent, p.panel), title, st(p.accent, p.panel).add_modifier(Modifier::BOLD));
-    app.hits.push(Hit { rect, target: Target::Overlay });
+    app.drawn.hits.push(Hit { rect, target: Target::Overlay });
 }
 
 fn button(buf: &mut Buffer, app: &mut App, p: &Palette, (x, y): (u16, u16), label: &str, target: Target, primary: bool) -> u16 {
     let focused = app.key_focus.as_ref() == Some(&target);
     let text = if focused { format!("▸ {label} ◂") } else { format!("[ {label} ]") };
     let w = text.width() as u16;
-    let hovered = app.hover.as_ref() == Some(&target) || focused;
+    let hovered = app.pointer.hover.as_ref() == Some(&target) || focused;
     let mut style = if hovered || primary { st(p.accent_fg, p.accent) } else { st(p.fg, p.raised) };
     if focused {
         style = style.add_modifier(Modifier::BOLD);
     }
     put(buf, x, y, &text, style, w);
-    app.hits.push(Hit { rect: Rect { x, y, width: w, height: 1 }, target });
+    app.drawn.hits.push(Hit { rect: Rect { x, y, width: w, height: 1 }, target });
     w
 }
 
@@ -1361,14 +1332,14 @@ fn draw_theme_picker(buf: &mut Buffer, app: &mut App, p: &Palette, area: Rect) {
     put_right(buf, ix + iw, rect.y + 1, &format!("{} of {} themes", list.len(), THEMES.len()), st(p.dim, p.panel));
 
     let list_rect = Rect { x: ix, y: rect.y + 3, width: iw, height: rect.height.saturating_sub(7) };
-    app.list_height = list_rect.height as usize;
-    app.hits.push(Hit { rect: list_rect, target: Target::ThemeList });
+    app.drawn.list_height = list_rect.height as usize;
+    app.drawn.hits.push(Hit { rect: list_rect, target: Target::ThemeList });
     for r in 0..list_rect.height as usize {
         let i = offset + r;
         let Some(&ti) = list.get(i) else { break };
         let y = list_rect.y + r as u16;
         let row = Rect { x: list_rect.x, y, width: list_rect.width, height: 1 };
-        let hovered = app.hover == Some(Target::ThemeRow(i));
+        let hovered = app.pointer.hover == Some(Target::ThemeRow(i));
         let style = if i == selected {
             st(p.sel_fg, p.sel_bg)
         } else if hovered {
@@ -1389,7 +1360,7 @@ fn draw_theme_picker(buf: &mut Buffer, app: &mut App, p: &Palette, area: Rect) {
                 buf[(cell_x + 1, y)].set_symbol("█").set_style(Style::default().fg(color));
             }
         }
-        app.hits.push(Hit { rect: row, target: Target::ThemeRow(i) });
+        app.drawn.hits.push(Hit { rect: row, target: Target::ThemeRow(i) });
     }
     if list.is_empty() {
         put(buf, list_rect.x + 1, list_rect.y, "no themes match", st(p.dim, p.panel), list_rect.width);
@@ -1415,87 +1386,38 @@ fn tail(s: &str, cells: usize) -> &str {
 
 fn draw_search(buf: &mut Buffer, app: &mut App, p: &Palette, area: Rect) {
     let rect = centered(area, 100, area.height.saturating_sub(4));
-    let by_tags = matches!(&app.overlay, Some(Overlay::Search(s)) if s.by_tags());
-    dialog(buf, app, p, rect, if by_tags { "Playback › Library › Search" } else { "Playback › Search" });
-    let ix = rect.x + 2;
-    let iw = rect.width - 4;
+    let (ix, iw) = (rect.x + 2, rect.width - 4);
     let list_rect = Rect { x: ix, y: rect.y + 3, width: iw, height: rect.height.saturating_sub(8) };
     let h = list_rect.height as usize;
-    app.list_height = h;
+    app.drawn.list_height = h;
+    let Some(Overlay::Search(s)) = app.overlay.as_mut() else { return };
+    s.fit(h);
+    let title = if s.by_tags() { "Playback › Library › Search" } else { "Playback › Search" };
+    let (query, counter, notes) = (s.query.clone(), search_counter(s), search_notes(s));
+    let view = s.offset..s.offset + h;
+    let row = |i| s.result(i).map(|song| SearchRow { i, selected: i == s.selected, title: song.title().into_owned(), folders: s.trail(song) });
+    let rows: Vec<SearchRow> = view.clone().map_while(row).collect();
+    let location = s.highlighted().filter(|_| view.contains(&s.selected)).map(|song| s.trail(song));
+    let (offset, count) = (s.offset, s.count());
 
-    if let Some(Overlay::Search(s)) = app.overlay.as_mut() {
-        s.fit(h);
-    }
-    let Some(Overlay::Search(s)) = &app.overlay else { return };
-    let (query, count, total, indexing, blank) = (s.query.clone(), s.count(), s.total(), s.indexing(), s.is_blank());
-    let (selected, offset) = (s.selected, s.offset);
-    let root_name = fsx::contract_tilde_path(s.root()).to_string();
-    let rows: Vec<(usize, String, Vec<String>)> =
-        (offset..offset + h).map_while(|i| s.result(i).map(|song| (i, song.title().into_owned(), s.trail(song)))).collect();
-    let location = s.highlighted().filter(|_| (offset..offset + h).contains(&selected)).map(|song| s.trail(song));
-
-    let songs = if total == 1 { "song" } else { "songs" };
-    let ticked = match &app.overlay {
-        Some(Overlay::Search(s)) if !s.marks.is_empty() => format!("{} ticked · ", s.marks.len()),
-        _ => String::new(),
-    };
-    let counter = if indexing {
-        "reading folders…".to_string()
-    } else if blank {
-        format!("{ticked}{total} {songs}")
-    } else {
-        format!("{ticked}{count} of {total} {songs}")
-    };
-    put(buf, ix, rect.y + 1, "Search ", st(p.dim, p.panel), 7);
+    dialog(buf, app, p, rect, title);
+    let dim = st(p.dim, p.panel);
+    put(buf, ix, rect.y + 1, "Search ", dim, 7);
     let field = Rect { x: ix + 7, y: rect.y + 1, width: iw.saturating_sub(7 + counter.width() as u16 + 2).max(8), height: 1 };
     fill(buf, field, st(p.fg, p.raised));
     let typed = format!("{}▌", tail(&query, field.width.saturating_sub(3) as usize));
     put(buf, field.x + 1, field.y, &typed, st(p.fg, p.raised), field.width.saturating_sub(1));
-    put_right(buf, ix + iw, rect.y + 1, &counter, st(p.dim, p.panel));
+    put_right(buf, ix + iw, rect.y + 1, &counter, dim);
 
-    app.hits.push(Hit { rect: list_rect, target: Target::SearchList });
-    for (i, title, folders) in &rows {
-        let i = *i;
-        let y = list_rect.y + (i - offset) as u16;
-        let row = Rect { x: list_rect.x, y, width: list_rect.width, height: 1 };
-        let (title_style, trail_style) = if i == selected {
-            (st(p.sel_fg, p.sel_bg), st(p.sel_fg, p.sel_bg))
-        } else if row_hovered(app, TickRow::Search(i)) {
-            (st(p.fg, p.hover_bg), st(p.dim, p.hover_bg))
-        } else {
-            (st(p.fg, p.panel), st(p.dim, p.panel))
-        };
-        fill(buf, row, title_style);
-        let whole = search::trail_text(folders, usize::MAX);
-        let (title_cells, trail_cells) = search::row_cells(title.width(), whole.width(), row.width.saturating_sub(3) as usize);
-        put(buf, row.x + 2, y, title, title_style, title_cells as u16);
-        if trail_cells > 0 {
-            let trail = search::trail_text(folders, trail_cells);
-            let w = trail.width().min(trail_cells) as u16;
-            put(buf, row.x + row.width - 1 - w, y, &trail, trail_style, w);
-        }
-        app.hits.push(Hit { rect: row, target: Target::SearchRow(i) });
-        tick_cell(buf, app, p, row.x, y, TickRow::Search(i), title_style);
+    app.drawn.hits.push(Hit { rect: list_rect, target: Target::SearchList });
+    for (y, row) in (list_rect.y..).zip(&rows) {
+        draw_search_row(buf, app, p, Rect { y, height: 1, ..list_rect }, row);
     }
     scroll_mark(buf, rect.x + rect.width - 1, list_rect.y, h, count, offset, st(p.accent, p.panel));
-
-    let dim = st(p.dim, p.panel);
     if rows.is_empty() {
-        let (first, second) = if indexing {
-            ("Reading the folders…".to_string(), String::new())
-        } else if blank && by_tags {
-            ("Type any part of a title, artist, album or genre".to_string(), format!("Searching the tags of {total} {songs}"))
-        } else if blank {
-            ("Type any part of a song, album or artist".to_string(), format!("Searching {total} {songs} in {root_name}"))
-        } else if by_tags {
-            ("No songs match".to_string(), "Every word has to be in the song's title, artist, album or genre".to_string())
-        } else {
-            ("No songs match".to_string(), "Every word has to be in the song's name or the folders it is in".to_string())
-        };
-        put(buf, list_rect.x + 1, list_rect.y, &first, dim, list_rect.width.saturating_sub(1));
-        put(buf, list_rect.x + 1, list_rect.y + 1, &second, dim, list_rect.width.saturating_sub(1));
+        put(buf, ix + 1, list_rect.y, &notes.0, dim, iw.saturating_sub(1));
+        put(buf, ix + 1, list_rect.y + 1, &notes.1, dim, iw.saturating_sub(1));
     }
-
     if let Some(folders) = location {
         let y = rect.y + rect.height - 4;
         put(buf, ix, y, "in ", dim, 3);
@@ -1503,123 +1425,159 @@ fn draw_search(buf: &mut Buffer, app: &mut App, p: &Palette, area: Rect) {
     }
 
     let by = rect.y + rect.height - 2;
-    let note = match &app.toast {
-        Some((message, _)) => (message.clone(), st(p.accent, p.panel)),
-        None => ("↑↓ choose · Enter plays · → more · Esc closes".to_string(), dim),
+    let (note, style) = match &app.toast {
+        Some((message, _)) => (message.as_str(), st(p.accent, p.panel)),
+        None => ("↑↓ choose · Enter plays · → more · Esc closes", dim),
     };
-    put(buf, ix, by, &note.0, note.1, iw.saturating_sub(22));
+    put(buf, ix, by, note, style, iw.saturating_sub(22));
     let close_w = "[ Close ]".width() as u16;
     let play_w = "[ Play ]".width() as u16;
     button(buf, app, p, (ix + iw - close_w, by), "Close", Target::SearchClose, false);
     button(buf, app, p, (ix + iw - close_w - play_w - 2, by), "Play", Target::SearchPlay, true);
 }
 
-fn draw_open_dialog(buf: &mut Buffer, app: &mut App, p: &Palette, area: Rect) {
+fn songs_in_all(total: usize) -> String {
+    format!("{total} {}", if total == 1 { "song" } else { "songs" })
+}
+
+fn search_counter(s: &Search) -> String {
+    if s.indexing() {
+        return "reading folders…".to_string();
+    }
+    let ticked = if s.marks.is_empty() { String::new() } else { format!("{} ticked · ", s.marks.len()) };
+    let total = songs_in_all(s.total());
+    if s.is_blank() { format!("{ticked}{total}") } else { format!("{ticked}{} of {total}", s.count()) }
+}
+
+fn search_notes(s: &Search) -> (String, String) {
+    if s.indexing() {
+        return ("Reading the folders…".into(), String::new());
+    }
+    let total = songs_in_all(s.total());
+    match (s.is_blank(), s.by_tags()) {
+        (true, true) => ("Type any part of a title, artist, album or genre".into(), format!("Searching the tags of {total}")),
+        (true, false) => ("Type any part of a song, album or artist".into(), format!("Searching {total} in {}", fsx::contract_tilde_path(s.root()))),
+        (false, true) => ("No songs match".into(), "Every word has to be in the song's title, artist, album or genre".into()),
+        (false, false) => ("No songs match".into(), "Every word has to be in the song's name or the folders it is in".into()),
+    }
+}
+
+struct SearchRow {
+    i: usize,
+    selected: bool,
+    title: String,
+    folders: Vec<String>,
+}
+
+fn draw_search_row(buf: &mut Buffer, app: &mut App, p: &Palette, rect: Rect, row: &SearchRow) {
+    let tick = TickRow::Search(row.i);
+    let (title_style, trail_style) = if row.selected {
+        (st(p.sel_fg, p.sel_bg), st(p.sel_fg, p.sel_bg))
+    } else if row_hovered(app, tick) {
+        (st(p.fg, p.hover_bg), st(p.dim, p.hover_bg))
+    } else {
+        (st(p.fg, p.panel), st(p.dim, p.panel))
+    };
+    fill(buf, rect, title_style);
+    let whole = search::trail_text(&row.folders, usize::MAX);
+    let (title_cells, trail_cells) = search::row_cells(row.title.width(), whole.width(), rect.width.saturating_sub(3) as usize);
+    put(buf, rect.x + 2, rect.y, &row.title, title_style, title_cells as u16);
+    if trail_cells > 0 {
+        let trail = search::trail_text(&row.folders, trail_cells);
+        let w = trail.width().min(trail_cells) as u16;
+        put(buf, rect.x + rect.width - 1 - w, rect.y, &trail, trail_style, w);
+    }
+    app.drawn.hits.push(Hit { rect, target: Target::SearchRow(row.i) });
+    tick_cell(buf, app, p, rect.x, rect.y, tick, title_style);
+}
+
+fn draw_open_dialog(buf: &mut Buffer, app: &mut App, d: &OpenDialog, p: &Palette, area: Rect) {
     let rect = centered(area, 92, area.height.saturating_sub(4).min(28));
-    let Some(Overlay::Open(d)) = &app.overlay else { return };
-    let mode = d.mode;
-    let title = match mode {
+    let title = match d.mode {
         OpenMode::MusicFolder => "Settings › Music Folder",
         OpenMode::ImportPlaylists => "File › Add New Playlist",
         OpenMode::Open => "File › Open Folder",
     };
-    let (path, editing, dir, entries, selected, offset, places, checked) =
-        (d.path.clone(), d.editing_path, d.dir.clone(), d.entries.clone(), d.selected, d.offset, d.places.clone(), d.checked.clone());
     dialog(buf, app, p, rect, title);
 
-    let ix = rect.x + 2;
-    let iw = rect.width - 4;
+    let (ix, iw) = (rect.x + 2, rect.width - 4);
     put(buf, ix, rect.y + 1, "Path ", st(p.dim, p.panel), 5);
     let field = Rect { x: ix + 5, y: rect.y + 1, width: iw - 5, height: 1 };
-    let fstyle = if editing { st(p.fg, p.raised).add_modifier(Modifier::BOLD) } else { st(p.fg, p.raised) };
+    let fstyle = if d.editing_path { st(p.fg, p.raised).add_modifier(Modifier::BOLD) } else { st(p.fg, p.raised) };
     fill(buf, field, fstyle);
-    let shown = if editing { format!("{path}▌") } else { path };
+    let shown = if d.editing_path { format!("{}▌", d.path) } else { d.path.clone() };
     put(buf, field.x + 1, field.y, &shown, fstyle, field.width.saturating_sub(16));
-    put_right(buf, field.x + field.width - 1, field.y, if editing { "Tab completes" } else { "click to type" }, st(p.dim, p.raised));
-    app.hits.push(Hit { rect: field, target: Target::OpenPath });
+    put_right(buf, field.x + field.width - 1, field.y, if d.editing_path { "Tab completes" } else { "click to type" }, st(p.dim, p.raised));
+    app.drawn.hits.push(Hit { rect: field, target: Target::OpenPath });
 
-    let body_y = rect.y + 3;
-    let body_h = rect.height.saturating_sub(6);
     let places_w = 24u16.min(iw / 3);
-    let places_rect = Rect { x: ix, y: body_y, width: places_w, height: body_h };
-    frame_box(buf, places_rect, st(p.raised, p.panel), "Places", st(p.dim, p.panel));
-    for (i, (label, path)) in places.iter().enumerate() {
-        let y = places_rect.y + 1 + i as u16;
-        if y >= places_rect.y + places_rect.height - 1 {
-            break;
-        }
-        let row = Rect { x: places_rect.x + 1, y, width: places_rect.width - 2, height: 1 };
-        let available = path.is_dir();
-        let hovered = app.hover == Some(Target::OpenPlace(i));
-        let style = if hovered {
+    let places = Rect { x: ix, y: rect.y + 3, width: places_w, height: rect.height.saturating_sub(6) };
+    draw_places(buf, app, d, p, places);
+    draw_open_list(buf, app, d, p, Rect { x: ix + places_w + 1, width: iw - places_w - 1, ..places });
+
+    let by = rect.y + rect.height - 2;
+    let buttons: &[(&str, OpenButton)] = match d.mode {
+        OpenMode::MusicFolder => &[("Use This Folder", OpenButton::Open)],
+        OpenMode::ImportPlaylists => &[("Import", OpenButton::Import)],
+        OpenMode::Open => &[("Open", OpenButton::Open), ("Play", OpenButton::Play), ("Shuffle", OpenButton::Shuffle)],
+    };
+    let mut x = ix;
+    for (i, &(label, which)) in buttons.iter().chain(&[("Cancel", OpenButton::Cancel)]).enumerate() {
+        x += button(buf, app, p, (x, by), label, Target::OpenButton(which), i == 0) + 2;
+    }
+    let hint = "click or Space checks · Enter imports";
+    if d.mode == OpenMode::ImportPlaylists && (ix + iw).saturating_sub(x) as usize > hint.width() {
+        put_right(buf, ix + iw, by, hint, st(p.dim, p.panel));
+    }
+}
+
+fn draw_places(buf: &mut Buffer, app: &mut App, d: &OpenDialog, p: &Palette, area: Rect) {
+    frame_box(buf, area, st(p.raised, p.panel), "Places", st(p.dim, p.panel));
+    let bottom = area.y + area.height - 1;
+    for (y, (i, place)) in (area.y + 1..bottom).zip(d.places.iter().enumerate()) {
+        let row = Rect { x: area.x + 1, y, width: area.width - 2, height: 1 };
+        let style = if app.pointer.hover == Some(Target::OpenPlace(i)) {
             st(p.accent_fg, p.accent)
-        } else if *path == dir {
+        } else if place.path == d.dir {
             st(p.sel_fg, p.sel_bg)
-        } else if available {
+        } else if place.available {
             st(p.fg, p.panel)
         } else {
             st(p.dim, p.panel)
         };
         fill(buf, row, style);
-        put(buf, row.x + 1, y, label, style, row.width - 1);
-        app.hits.push(Hit { rect: row, target: Target::OpenPlace(i) });
+        put(buf, row.x + 1, y, &place.label, style, row.width - 1);
+        app.drawn.hits.push(Hit { rect: row, target: Target::OpenPlace(i) });
     }
+}
 
-    let list_box = Rect { x: ix + places_w + 1, y: body_y, width: iw - places_w - 1, height: body_h };
-    frame_box(buf, list_box, st(p.raised, p.panel), &fsx::contract_tilde_path(&dir), st(p.dim, p.panel));
-    let list_rect = Rect { x: list_box.x + 1, y: list_box.y + 1, width: list_box.width - 2, height: list_box.height - 2 };
-    app.list_height = list_rect.height as usize;
-    app.hits.push(Hit { rect: list_rect, target: Target::OpenList });
-    for r in 0..list_rect.height as usize {
-        let i = offset + r;
-        if i > entries.len() {
-            break;
-        }
-        let y = list_rect.y + r as u16;
-        let row = Rect { x: list_rect.x, y, width: list_rect.width, height: 1 };
-        let hovered = app.hover == Some(Target::OpenRow(i));
-        let style = if i == selected {
+fn draw_open_list(buf: &mut Buffer, app: &mut App, d: &OpenDialog, p: &Palette, area: Rect) {
+    frame_box(buf, area, st(p.raised, p.panel), &fsx::contract_tilde_path(&d.dir), st(p.dim, p.panel));
+    let list = Rect { x: area.x + 1, y: area.y + 1, width: area.width - 2, height: area.height - 2 };
+    app.drawn.list_height = list.height as usize;
+    app.drawn.hits.push(Hit { rect: list, target: Target::OpenList });
+    for (y, i) in (list.y..list.y + list.height).zip(d.offset..=d.entries.len()) {
+        let row = Rect { y, height: 1, ..list };
+        let entry = i.checked_sub(1).map(|k| &d.entries[k]);
+        let is_file = entry.is_some_and(|e| e.kind == Kind::Track);
+        let style = if i == d.selected {
             st(p.sel_fg, p.sel_bg)
-        } else if hovered {
+        } else if app.pointer.hover == Some(Target::OpenRow(i)) {
             st(p.fg, p.hover_bg)
         } else {
-            st(p.folder, p.panel)
+            st(if is_file { p.fg } else { p.folder }, p.panel)
         };
         fill(buf, row, style);
-        let file = i > 0 && entries[i - 1].kind == Kind::Track;
-        let label = if i == 0 {
-            "..".to_string()
-        } else if file {
-            format!("{} {}", if checked.contains(&entries[i - 1].path) { "✓" } else { " " }, entries[i - 1].name)
-        } else {
-            entries[i - 1].name.clone()
+        let label = match entry {
+            None => Cow::Borrowed(".."),
+            Some(e) if is_file => format!("{} {}", if d.checked.contains(&e.path) { "✓" } else { " " }, e.name).into(),
+            Some(e) => Cow::Borrowed(e.name.as_str()),
         };
-        let style = if file && i != selected && !hovered { st(p.fg, p.panel) } else { style };
         put(buf, row.x + 1, y, &label, style, row.width.saturating_sub(3));
-        if i > 0 && !file {
+        if entry.is_some() && !is_file {
             put(buf, row.x + row.width - 2, y, "›", style, 1);
         }
-        app.hits.push(Hit { rect: row, target: Target::OpenRow(i) });
-    }
-
-    let by = rect.y + rect.height - 2;
-    let mut x = ix;
-    if mode == OpenMode::MusicFolder {
-        x += button(buf, app, p, (x, by), "Use This Folder", Target::OpenButton(OpenButton::Open), true) + 2;
-    } else if mode == OpenMode::ImportPlaylists {
-        x += button(buf, app, p, (x, by), "Import", Target::OpenButton(OpenButton::Import), true) + 2;
-    } else {
-        x += button(buf, app, p, (x, by), "Open", Target::OpenButton(OpenButton::Open), true) + 2;
-        x += button(buf, app, p, (x, by), "Play", Target::OpenButton(OpenButton::Play), false) + 2;
-        x += button(buf, app, p, (x, by), "Shuffle", Target::OpenButton(OpenButton::Shuffle), false) + 2;
-    }
-    let cancel_w = button(buf, app, p, (x, by), "Cancel", Target::OpenButton(OpenButton::Cancel), false);
-    if mode == OpenMode::ImportPlaylists {
-        let hint = "click or Space checks · Enter imports";
-        let free = (ix + iw).saturating_sub(x + cancel_w + 2);
-        if free as usize > hint.width() {
-            put_right(buf, ix + iw, by, hint, st(p.dim, p.panel));
-        }
+        app.drawn.hits.push(Hit { rect: row, target: Target::OpenRow(i) });
     }
 }
 
@@ -1714,11 +1672,11 @@ fn draw_about(buf: &mut Buffer, app: &mut App, p: &Palette, area: Rect) {
     let y = rect.y + 3;
     let lx = x + put(buf, x, y, ABOUT_COPYRIGHT, st(p.fg, p.panel), max);
     let mut style = st(p.accent, p.panel).add_modifier(Modifier::UNDERLINED);
-    if app.hover.as_ref() == Some(&Target::AboutLink) {
+    if app.pointer.hover.as_ref() == Some(&Target::AboutLink) {
         style = style.add_modifier(Modifier::BOLD);
     }
     let lw = put(buf, lx, y, ABOUT_LINK, style, max.saturating_sub(lx - x));
-    app.hits.push(Hit { rect: Rect { x: lx, y, width: lw, height: 1 }, target: Target::AboutLink });
+    app.drawn.hits.push(Hit { rect: Rect { x: lx, y, width: lw, height: 1 }, target: Target::AboutLink });
 }
 
 fn draw_playlist_name(buf: &mut Buffer, app: &mut App, p: &Palette, area: Rect) {
@@ -1772,81 +1730,87 @@ fn draw_text_box(buf: &mut Buffer, app: &mut App, p: &Palette, area: Rect, title
     }
 }
 
+const EQ_COL: u16 = 6;
+const EQ_SCALE: u16 = 6;
+const EQ_COLS: u16 = 11;
+
 fn draw_equalizer(buf: &mut Buffer, app: &mut App, p: &Palette, area: Rect) {
-    use crate::eq::{LABELS, MAX_DB};
-    let col_w = 6u16;
-    let scale_w = 6u16;
-    let w = scale_w + col_w * 11 + 6;
-    let free = app.free_rect;
-    let (region, rows) = if free.height >= 12 + 8 {
-        (free, 13u16.min(free.height - 12))
-    } else {
-        (app.content_rect, 13u16.min(area.height.saturating_sub(16)).max(5))
-    };
-    let h = rows + 10;
-    let rect = centered(region, w, h);
+    let free = app.drawn.free;
+    let (region, rows) =
+        if free.height >= 12 + 8 { (free, 13u16.min(free.height - 12)) } else { (app.drawn.content, 13u16.min(area.height.saturating_sub(16)).max(5)) };
+    let rect = centered(region, EQ_SCALE + EQ_COL * EQ_COLS + 6, rows + 10);
     dialog(buf, app, p, rect, "Settings › Equalizer");
 
-    let ix = rect.x + 2;
-    let iw = rect.width - 4;
-    let song = app.eq_song();
-    let curve = app.eq_curve();
-    let source = app.eq_source();
+    let (ix, iw) = (rect.x + 2, rect.width - 4);
     let enabled = app.settings.eq_enabled;
+    let (song, note) = eq_heading(app);
+    put(buf, ix, rect.y + 1, &song, st(p.fg, p.panel).add_modifier(Modifier::BOLD), iw);
+    put(buf, ix, rect.y + 2, &note, st(if enabled { p.dim } else { p.warn }, p.panel), iw);
 
-    let (line1, line2) = match &song {
-        None => ("Nothing playing".to_string(), "Start a song, then shape its sound here.".to_string()),
-        Some(path) => {
-            let mut t = app.status.meta.title.clone();
-            if t.is_empty() {
-                t = fsx::title_from_path(path);
+    let curve = app.eq_curve();
+    app.drawn.eq = Rect { x: ix + EQ_SCALE, y: rect.y + 4, width: EQ_COL * EQ_COLS, height: rows };
+    draw_eq_bands(buf, app, p, &curve);
+
+    let hint = "Tab: buttons · h/l j/k, arrows · [ ] presets · s: save preset · n/b songs";
+    put(buf, ix, rect.y + rect.height - 3, hint, st(p.dim, p.panel), iw);
+    let by = rect.y + rect.height - 2;
+    let preset = format!("Preset: {} ▾", app.eq_store.locked().label(&curve));
+    app.drawn.eq_preset_x = ix;
+    let reset_x = ix + button(buf, app, p, (ix, by), &preset, Target::EqPreset, false) + 2;
+    let toggle_x = reset_x + button(buf, app, p, (reset_x, by), "Reset", Target::EqReset, false) + 2;
+    button(buf, app, p, (toggle_x, by), if enabled { "EQ: On" } else { "EQ: Off" }, Target::EqToggle, false);
+    let close_w = "[ Close ]".width() as u16;
+    button(buf, app, p, (ix + iw - close_w, by), "Close", Target::EqClose, true);
+}
+
+fn eq_heading(app: &App) -> (String, String) {
+    let Some(path) = app.eq_song() else {
+        return ("Nothing playing".into(), "Start a song, then shape its sound here.".into());
+    };
+    let meta = &app.status.meta;
+    let title = if meta.title.is_empty() { fsx::title_from_path(&path) } else { meta.title.clone() };
+    let heading = if meta.artist.is_empty() { title } else { format!("{title} — {}", meta.artist) };
+    let note = if !app.settings.eq_enabled {
+        "The equalizer is off (Settings › Equalizer On).".into()
+    } else {
+        match app.eq_source() {
+            Source::Own => "Custom EQ settings are automatically saved & remembered for each song.".into(),
+            Source::Folder(id) => {
+                format!("This folder's preset: {}. Changes you make apply to this song only.", app.eq_store.locked().preset_name(id))
             }
-            if !app.status.meta.artist.is_empty() {
-                t = format!("{t} — {}", app.status.meta.artist);
-            }
-            let note = if enabled {
-                match source {
-                    crate::eq::Source::Own => "Custom EQ settings are automatically saved & remembered for each song.".to_string(),
-                    crate::eq::Source::Folder(id) => format!(
-                        "This folder's preset: {}. Changes you make apply to this song only.",
-                        app.eq_store.lock().unwrap().preset_name(id)
-                    ),
-                    crate::eq::Source::None => "Flat. A preset you pick also applies to the other songs in this folder.".to_string(),
-                }
-            } else {
-                "The equalizer is off (Settings › Equalizer On).".to_string()
-            };
-            (t, note)
+            Source::None => "Flat. A preset you pick also applies to the other songs in this folder.".into(),
         }
     };
-    put(buf, ix, rect.y + 1, &line1, st(p.fg, p.panel).add_modifier(Modifier::BOLD), iw);
-    put(buf, ix, rect.y + 2, &line2, st(if enabled { p.dim } else { p.warn }, p.panel), iw);
+    (heading, note)
+}
 
-    let top = rect.y + 4;
+fn draw_eq_bands(buf: &mut Buffer, app: &mut App, p: &Palette, curve: &Curve) {
+    let grid = app.drawn.eq;
+    let rows = grid.height;
     let row_of = |db: f32| -> u16 { (((MAX_DB - db) / (2.0 * MAX_DB)) * (rows - 1) as f32).round() as u16 };
     let zero = row_of(0.0);
     for (db, label) in [(MAX_DB, "+20"), (10.0, "+10"), (0.0, "0"), (-10.0, "-10"), (-MAX_DB, "-20")] {
-        put_right(buf, ix + scale_w - 1, top + row_of(db), label, st(p.dim, p.panel));
+        put_right(buf, grid.x - 1, grid.y + row_of(db), label, st(p.dim, p.panel));
     }
-    let cols_x = ix + scale_w;
-    app.eq_rect = Rect { x: cols_x, y: top, width: col_w * 11, height: rows };
-    let active = song.is_some() && enabled;
-
-    for band in 0..11usize {
-        let x = cols_x + col_w * band as u16;
+    let active = app.eq_song().is_some() && app.settings.eq_enabled;
+    for (x, band) in (grid.x..).step_by(EQ_COL as usize).zip(0..EQ_COLS as usize) {
         let selected = app.eq_band == band && app.key_focus.is_none();
-        let hovered = app.hover == Some(Target::EqBand(band));
+        let raised = selected || app.pointer.hover == Some(Target::EqBand(band));
         let db = curve.get(band);
         let vrow = row_of(db);
-        let bar_color = if !active { p.dim } else if selected { p.accent } else { p.folder };
-        let col_rect = Rect { x, y: top, width: col_w, height: rows + 2 };
-        if selected || hovered {
-            fill(buf, Rect { x, y: top, width: col_w - 1, height: rows }, st(p.fg, p.hover_bg));
+        let bar_color = if !active {
+            p.dim
+        } else if selected {
+            p.accent
+        } else {
+            p.folder
+        };
+        let bg = if raised { p.hover_bg } else { p.panel };
+        if raised {
+            fill(buf, Rect { x, y: grid.y, width: EQ_COL - 1, height: rows }, st(p.fg, bg));
         }
         for r in 0..rows {
-            let y = top + r;
-            let bg = if selected || hovered { p.hover_bg } else { p.panel };
-            let in_bar = (r >= vrow.min(zero)) && (r <= vrow.max(zero)) && vrow != zero;
+            let in_bar = (vrow.min(zero)..=vrow.max(zero)).contains(&r) && vrow != zero;
             let (sym, fg) = if r == vrow {
                 ("▆▆", if active { p.fg } else { p.dim })
             } else if in_bar {
@@ -1856,7 +1820,7 @@ fn draw_equalizer(buf: &mut Buffer, app: &mut App, p: &Palette, area: Rect) {
             } else {
                 ("╎ ", p.raised)
             };
-            put(buf, x + 1, y, sym, st(fg, bg), 2);
+            put(buf, x + 1, grid.y + r, sym, st(fg, bg), 2);
         }
         let value = if db.abs() < 0.05 {
             "0".to_string()
@@ -1865,31 +1829,56 @@ fn draw_equalizer(buf: &mut Buffer, app: &mut App, p: &Palette, area: Rect) {
         } else {
             format!("{db:+.1}")
         };
-        let vstyle = if selected { st(p.accent, p.panel).add_modifier(Modifier::BOLD) } else { st(p.dim, p.panel) };
-        put(buf, x, top + rows, &value, vstyle, col_w - 1);
+        let on = st(p.accent, p.panel).add_modifier(Modifier::BOLD);
+        put(buf, x, grid.y + rows, &value, if selected { on } else { st(p.dim, p.panel) }, EQ_COL - 1);
         let label = if band == 0 { "pre" } else { LABELS[band - 1] };
-        let lstyle = if selected { st(p.accent, p.panel).add_modifier(Modifier::BOLD) } else { st(p.fg, p.panel) };
-        put(buf, x, top + rows + 1, label, lstyle, col_w - 1);
-        app.hits.push(Hit { rect: col_rect, target: Target::EqBand(band) });
+        put(buf, x, grid.y + rows + 1, label, if selected { on } else { st(p.fg, p.panel) }, EQ_COL - 1);
+        app.drawn.hits.push(Hit { rect: Rect { x, y: grid.y, width: EQ_COL, height: rows + 2 }, target: Target::EqBand(band) });
+    }
+}
+
+#[cfg(test)]
+mod put_tests {
+    use super::*;
+
+    fn put_any(buf: &mut Buffer, x: u16, y: u16, s: &str, style: Style, max: u16) -> u16 {
+        if max == 0 || y >= buf.area.height || x >= buf.area.width {
+            return 0;
+        }
+        let max = max.min(buf.area.width - x);
+        let mut text = s.to_string();
+        if s.width() > usize::from(max) {
+            text.clear();
+            for ch in s.chars() {
+                if text.width() + ch.width().unwrap_or(0) + 1 > usize::from(max) {
+                    break;
+                }
+                text.push(ch);
+            }
+            text.push('…');
+        }
+        buf.set_stringn(x, y, text, max.into(), style).0 - x
     }
 
-    let hint_y = rect.y + rect.height - 3;
-    put(
-        buf,
-        ix,
-        hint_y,
-        "Tab: buttons · h/l j/k, arrows · [ ] presets · s: save preset · n/b songs",
-        st(p.dim, p.panel),
-        iw,
-    );
-    let by = rect.y + rect.height - 2;
-    let mut bx = ix;
-    let preset = format!("Preset: {} ▾", app.eq_store.lock().unwrap().label(&curve));
-    app.eq_preset_x = bx;
-    bx += button(buf, app, p, (bx, by), &preset, Target::EqPreset, false) + 2;
-    bx += button(buf, app, p, (bx, by), "Reset", Target::EqReset, false) + 2;
-    bx += button(buf, app, p, (bx, by), if enabled { "EQ: On" } else { "EQ: Off" }, Target::EqToggle, false) + 2;
-    let close_w = "[ Close ]".width() as u16;
-    let _ = bx;
-    button(buf, app, p, (ix + iw - close_w, by), "Close", Target::EqClose, true);
+    #[test]
+    fn plain_text_lands_in_the_same_cells_as_any_other_text() {
+        let mut seed = 0x1234_5678_u32;
+        let mut pick = move |n: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) % n
+        };
+        let area = Rect::new(0, 0, 24, 3);
+        for _ in 0..50_000 {
+            let s: String = (0..pick(30)).map(|_| char::from(0x20 + pick(0x5f) as u8)).collect();
+            assert!(plain_ascii(&s));
+            let (x, y, max) = (pick(28) as u16, pick(4) as u16, pick(30) as u16);
+            let style = Style::default().fg(Color::Indexed(pick(256) as u8)).bg(Color::Indexed(pick(256) as u8));
+            let mut a = Buffer::empty(area);
+            a.set_string(0, 1, "text that was there before", Style::default());
+            let mut b = a.clone();
+            assert_eq!(put(&mut a, x, y, &s, style, max), put_any(&mut b, x, y, &s, style, max), "{s:?} at {x},{y} max {max}");
+            assert_eq!(a, b, "{s:?} at {x},{y} max {max}");
+        }
+        assert!(!plain_ascii("é") && !plain_ascii("\t") && !plain_ascii("\u{7f}") && plain_ascii(""));
+    }
 }

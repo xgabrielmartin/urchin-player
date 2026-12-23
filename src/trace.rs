@@ -2,9 +2,11 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::lock::Lock;
 
 static ON: AtomicBool = AtomicBool::new(false);
 static FILE: Mutex<Option<File>> = Mutex::new(None);
@@ -18,7 +20,7 @@ pub fn init() -> Option<PathBuf> {
     let _ = fs::create_dir_all(&dir);
     let path = dir.join("trace.log");
     let file = OpenOptions::new().create(true).append(true).open(&path).ok()?;
-    *FILE.lock().unwrap_or_else(|e| e.into_inner()) = Some(file);
+    *FILE.locked() = Some(file);
     ON.store(true, Ordering::Relaxed);
     line(format_args!("==== Urchin {} started, pid {}", env!("CARGO_PKG_VERSION"), std::process::id()));
     Some(path)
@@ -33,7 +35,7 @@ pub fn line(args: fmt::Arguments) {
         return;
     }
     let stamp = stamp();
-    let mut file = FILE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut file = FILE.locked();
     if let Some(f) = file.as_mut() {
         let _ = writeln!(f, "{stamp} {args}");
     }
@@ -50,26 +52,18 @@ pub(crate) use tlog;
 
 fn stamp() -> String {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-    let ms = now.subsec_millis();
-    #[cfg(unix)]
-    {
-        let t = now.as_secs() as libc::time_t;
-        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-        unsafe { libc::localtime_r(&t, &mut tm) };
-        format!(
-            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
-            tm.tm_year + 1900,
-            tm.tm_mon + 1,
-            tm.tm_mday,
-            tm.tm_hour,
-            tm.tm_min,
-            tm.tm_sec,
-            ms
-        )
-    }
-    #[cfg(not(unix))]
-    {
-        let s = now.as_secs();
-        format!("{:02}:{:02}:{:02}.{:03} UTC", (s / 3600) % 24, (s / 60) % 60, s % 60, ms)
-    }
+    format!("{}.{:03}{}", clock(now.as_secs()), now.subsec_millis(), if cfg!(unix) { "" } else { " UTC" })
+}
+
+#[cfg(unix)]
+#[expect(unsafe_code)]
+fn clock(seconds: u64) -> String {
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe { libc::localtime_r(&(seconds as libc::time_t), &mut tm) };
+    format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec)
+}
+
+#[cfg(not(unix))]
+fn clock(seconds: u64) -> String {
+    format!("{:02}:{:02}:{:02}", (seconds / 3600) % 24, (seconds / 60) % 60, seconds % 60)
 }

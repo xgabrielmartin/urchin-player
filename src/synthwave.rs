@@ -1,18 +1,15 @@
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Color;
-use realfft::num_complex::Complex;
-use realfft::{RealFftPlanner, RealToComplex};
 
-use crate::night_sky::{Cover, Mark, NightSky, Sky, SHADES};
-use crate::spectrum::{Tap, FFT_SIZE};
-use crate::theme::{rgb_color, rgb_mix, SynthColors};
+use crate::night_sky::{Cover, Mark, NightSky, SHADES, Sky};
+use crate::picture::{Canvas, Fade, Picture, Step, braille, step_of};
+use crate::spectrum::{Ear, FFT_SIZE, Tap};
+use crate::theme::{SynthColors, rgb_color, rgb_mix, synthmoonwave_colors, synthwave_colors};
 
-const VOICE_HZ: [(f32, f32); VOICES] =
-    [(20.0, 80.0), (80.0, 130.0), (130.0, 200.0), (200.0, 300.0), (300.0, 450.0), (800.0, 3000.0), (4000.0, 9000.0)];
+const VOICE_HZ: [(f32, f32); VOICES] = [(20.0, 80.0), (80.0, 130.0), (130.0, 200.0), (200.0, 300.0), (300.0, 450.0), (800.0, 3000.0), (4000.0, 9000.0)];
 const VOICES: usize = 7;
 const SUN: usize = 0;
 const GLOW: usize = 1;
@@ -29,13 +26,6 @@ const VOICE_AVERAGE: f32 = 1.5;
 const FLUX_HISTORY: usize = 30;
 const REFRACTORY: f32 = 0.13;
 const VOICE_HIT_LEVEL: f32 = 0.4;
-const STALE: Duration = Duration::from_millis(200);
-const SILENCE_PEAK: f32 = 1.0e-4;
-const SILENCE_TAIL: usize = 1024;
-const SILENCE_HOLD: f32 = 0.12;
-const FADE_OUT: f32 = 2.5;
-const FADE_IN: f32 = 0.35;
-const MIN_STEP: f32 = 0.028;
 
 #[derive(Clone, Copy)]
 struct Voice {
@@ -103,35 +93,20 @@ impl Voice {
     }
 }
 
-struct Bands {
-    fft: Arc<dyn RealToComplex<f32>>,
-    window: Vec<f32>,
-    input: Vec<f32>,
-    spectrum: Vec<Complex<f32>>,
-    scratch: Vec<Complex<f32>>,
-    power: Vec<f32>,
+struct Voices {
+    ear: Ear,
     rate: u32,
     voices: [Voice; VOICES],
     time: f32,
 }
 
-impl Bands {
-    fn new() -> Bands {
-        let fft = RealFftPlanner::<f32>::new().plan_fft_forward(FFT_SIZE);
-        let window = (0..FFT_SIZE).map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / FFT_SIZE as f32).cos()).collect();
-        Bands {
-            input: fft.make_input_vec(),
-            spectrum: fft.make_output_vec(),
-            scratch: fft.make_scratch_vec(),
-            power: vec![0.0; FFT_SIZE / 2 + 1],
-            fft,
-            window,
-            rate: 0,
-            voices: [Voice::NEW; VOICES],
-            time: 0.0,
-        }
+impl Default for Voices {
+    fn default() -> Self {
+        Voices { ear: Ear::default(), rate: 0, voices: [Voice::NEW; VOICES], time: 0.0 }
     }
+}
 
+impl Voices {
     fn layout(&mut self, rate: u32) {
         if rate == self.rate {
             return;
@@ -151,29 +126,18 @@ impl Bands {
         for voice in &mut self.voices {
             voice.hit = 0.0;
         }
-        if !stale {
-            tap.latest(&mut self.input);
-        }
-        let quiet = stale || self.input[FFT_SIZE - SILENCE_TAIL..].iter().all(|x| x.abs() < SILENCE_PEAK);
+        let quiet = stale || !self.ear.hears(tap);
         if quiet {
             for voice in &mut self.voices {
                 voice.have_prev = false;
             }
             return true;
         }
-        for (x, w) in self.input.iter_mut().zip(&self.window) {
-            *x *= w;
-        }
-        if self.fft.process_with_scratch(&mut self.input, &mut self.spectrum, &mut self.scratch).is_err() {
-            return false;
-        }
-        for (p, c) in self.power.iter_mut().zip(&self.spectrum) {
-            *p = c.norm_sqr();
-        }
+        let power = self.ear.power();
         let scale = 1.0 / (FFT_SIZE as f32 * 0.25);
         let mut db = [0.0f32; VOICES];
         for (db, voice) in db.iter_mut().zip(self.voices.iter_mut()) {
-            let energy: f32 = self.power[voice.bins.0..voice.bins.1].iter().sum();
+            let energy: f32 = power[voice.bins.0..voice.bins.1].iter().sum();
             *db = 10.0 * (energy * scale * scale + 1e-14).log10();
             voice.loudest = db.max(voice.loudest - VOICE_FALL * dt).max(VOICE_FLOOR);
         }
@@ -184,9 +148,6 @@ impl Bands {
         false
     }
 }
-
-pub const OWN_COLORS: usize = usize::MAX;
-pub const MOON_COLORS: usize = usize::MAX - 1;
 
 const BG_LV: usize = 12;
 const FG_LV: usize = 10;
@@ -208,11 +169,6 @@ const DASH_NEAR: f32 = 1.5;
 const DASH_ON: f32 = 0.4;
 const ROAD_GLOW: f32 = 0.38;
 const CROSS_AT: f32 = 0.55;
-fn fade_curve(presence: f32) -> f32 {
-    let p = presence.clamp(0.0, 1.0);
-    p * p * (3.0 - 2.0 * p)
-}
-
 const SUN_ROWS: f32 = 0.75;
 
 const SUN_STRETCH: f32 = 1.22;
@@ -251,9 +207,8 @@ fn sun_base_radius(cols: usize, hr: usize) -> f32 {
 const REF_COLS: usize = 170;
 const REF_HR: usize = 16;
 const REF_RANGE: [u8; 85] = [
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 2, 3, 4, 4, 5, 5, 4, 3, 3, 4, 4, 5,
-    5, 4, 3, 5, 6, 6, 7, 8, 8, 8, 9, 9, 10, 9, 9, 8, 7, 7, 6, 7, 8, 8, 9, 8, 8, 7, 7, 7, 8, 8, 9, 10, 10, 11, 12, 12, 13, 13, 12,
-    13, 13, 14, 15,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 2, 3, 4, 4, 5, 5, 4, 3, 3, 4, 4, 5, 5, 4, 3, 5, 6, 6, 7, 8, 8, 8,
+    9, 9, 10, 9, 9, 8, 7, 7, 6, 7, 8, 8, 9, 8, 8, 7, 7, 7, 8, 8, 9, 10, 10, 11, 12, 12, 13, 13, 12, 13, 13, 14, 15,
 ];
 const REF_REACH: f32 = 29.78;
 const REF_TURN: usize = 60;
@@ -269,158 +224,169 @@ fn range_and_beyond(cols: usize, hr: usize) -> (Vec<i32>, i32) {
     range_outside(cols, hr, sun_reach(cols, hr))
 }
 
+struct Range {
+    heights: Vec<f32>,
+    turns: Vec<i8>,
+}
+
+impl Range {
+    fn of_length(need: usize) -> Range {
+        let mut heights: Vec<f32> = REF_RANGE.iter().map(|&v| v as f32).collect();
+        let (lo, hi) = (REF_TURN, REF_RANGE.len() - 1);
+        let (mut at, mut back) = (hi, true);
+        while heights.len() < need {
+            if back {
+                at -= 1;
+                back = at > lo;
+            } else {
+                at += 1;
+                back = at == hi;
+            }
+            heights.push(REF_RANGE[at] as f32);
+        }
+        let turns = turns_of(&heights);
+        Range { heights, turns }
+    }
+
+    fn level(&self, p: f32) -> f32 {
+        let last = self.heights.len() - 1;
+        let t = (p - 0.5).clamp(0.0, last as f32);
+        let i = (t.floor() as usize).min(last);
+        let j = (i + 1).min(last);
+        self.heights[i] + (self.heights[j] - self.heights[i]) * (t - i as f32)
+    }
+}
+
+fn turns_of(heights: &[f32]) -> Vec<i8> {
+    let n = heights.len();
+    let foot = heights.iter().position(|&v| v > 0.0).unwrap_or(n);
+    let mut turns = vec![0i8; n];
+    let mut i = foot;
+    while i < n {
+        let mut j = i;
+        while j + 1 < n && heights[j + 1] == heights[i] {
+            j += 1;
+        }
+        if i > foot && j + 1 < n {
+            let (l, r, v) = (heights[i - 1], heights[j + 1], heights[i]);
+            turns[(i + j) / 2] = if l < v && r < v {
+                1
+            } else if l > v && r > v {
+                -1
+            } else {
+                0
+            };
+        }
+        i = j + 1;
+    }
+    turns
+}
+
+struct Turn {
+    at: usize,
+    top: bool,
+    height: f32,
+}
+
 fn range_outside(cols: usize, hr: usize, reach: f32) -> (Vec<i32>, i32) {
     let mut out = vec![0i32; cols];
     let cx = cols as f32 / 2.0;
-    let ref_reach = REF_REACH;
-    let span = REF_RANGE.len() as f32 - ref_reach;
+    let span = REF_RANGE.len() as f32 - REF_REACH;
     let room = cx - reach;
     if room < 1.0 || hr == 0 {
         return (out, 0);
     }
     let sy = (hr as f32 / REF_HR as f32).min(RANGE_GIVE * room / span);
     let sx = (room / span).min(RANGE_GIVE * sy);
-    let need = (ref_reach + (room + 1.0 + BEYOND as f32) / sx).ceil() as usize + 2;
-    let mut range: Vec<f32> = REF_RANGE.iter().map(|v| *v as f32).collect();
-    let (lo, hi) = (REF_TURN, REF_RANGE.len() - 1);
-    let (mut at, mut back) = (hi, true);
-    while range.len() < need {
-        if back {
-            at -= 1;
-            back = at > lo;
-        } else {
-            at += 1;
-            back = at == hi;
-        }
-        range.push(REF_RANGE[at] as f32);
-    }
-    let n = range.len();
-    let foot = range.iter().position(|v| *v > 0.0).unwrap_or(n);
-    let mut turn = vec![0i8; n];
-    let mut i = foot;
-    while i < n {
-        let mut j = i;
-        while j + 1 < n && range[j + 1] == range[i] {
-            j += 1;
-        }
-        if i > foot && j + 1 < n {
-            let (l, r, v) = (range[i - 1], range[j + 1], range[i]);
-            turn[(i + j) / 2] = if l < v && r < v { 1 } else if l > v && r > v { -1 } else { 0 };
-        }
-        i = j + 1;
-    }
-    let level = |p: f32| {
-        let t = (p - 0.5).clamp(0.0, n as f32 - 1.0);
-        let i = (t.floor() as usize).min(n - 1);
-        let j = (i + 1).min(n - 1);
-        range[i] + (range[j] - range[i]) * (t - i as f32)
-    };
-    let first = cols / 2;
+    let range = Range::of_length((REF_REACH + (room + 1.0 + BEYOND as f32) / sx).ceil() as usize + 2);
+    let n = range.heights.len();
+    let (first, top) = (cols / 2, hr as i32);
     let mut rows: Vec<i32> = Vec::with_capacity(cols - first + BEYOND);
-    let mut held: Vec<(usize, i8, f32)> = Vec::new();
+    let mut turns: Vec<Turn> = Vec::new();
     for x in first..cols + BEYOND {
         let d = x as f32 + 0.5 - cx;
         if d < reach {
             rows.push(0);
             continue;
         }
-        let p = |d: f32| ref_reach + (d - reach) / sx;
-        let a = ((p(d - 0.5) - 0.5).ceil().max(0.0) as usize).min(n);
-        let b = ((p(d + 0.5) - 0.5).ceil().max(0.0) as usize).min(n);
-        let tops = (a..b).filter(|i| turn[*i] > 0).count();
-        let bottoms = (a..b).filter(|i| turn[*i] < 0).count();
-        let v = if tops > 0 && bottoms == 0 {
-            let v = (a..b).map(|i| range[i]).fold(0.0f32, f32::max);
-            held.push((x - first, 1, v));
-            v
-        } else if bottoms > 0 && tops == 0 {
-            let v = (a..b).map(|i| range[i]).fold(f32::MAX, f32::min);
-            held.push((x - first, -1, v));
-            v
-        } else {
-            level(p(d))
-        };
-        rows.push(((v * sy + 0.5).floor() as i32).clamp(0, hr as i32));
+        let p = |d: f32| REF_REACH + (d - reach) / sx;
+        let edge = |d: f32| ((p(d) - 0.5).ceil().max(0.0) as usize).min(n);
+        let within = edge(d - 0.5)..edge(d + 0.5);
+        let (heights, kinds) = (&range.heights[within.clone()], &range.turns[within]);
+        let height = match (kinds.contains(&1), kinds.contains(&-1)) {
+            (true, false) => Some((true, heights.iter().copied().fold(0.0f32, f32::max))),
+            (false, true) => Some((false, heights.iter().copied().fold(f32::MAX, f32::min))),
+            _ => None,
+        }
+        .map_or_else(
+            || range.level(p(d)),
+            |(top, height)| {
+                turns.push(Turn { at: x - first, top, height });
+                height
+            },
+        );
+        rows.push(((height * sy + 0.5).floor() as i32).clamp(0, top));
     }
-    if let Some(start) = rows.iter().position(|k| *k >= VALLEY_FLOOR) {
-        for k in &mut rows[start..] {
-            *k = (*k).max(VALLEY_FLOOR.min(hr as i32));
+    lift_to_valley_floor(&mut rows, top);
+    lift_tops_above_valleys(&mut rows, &turns, top);
+    shape_tops(&mut rows, top);
+    step_long_slopes(&mut rows);
+    if let Some(start) = lift_to_valley_floor(&mut rows, top) {
+        for t in (1..=start).rev() {
+            let clear = (first + t - 1) as f32 + 0.5 - cx >= reach;
+            if clear && rows[t - 1] < rows[t] - 1 {
+                rows[t - 1] = rows[t] - 1;
+            }
         }
     }
-    for (i, &(t, kind, v)) in held.iter().enumerate() {
-        if kind < 0 {
+    let beyond = rows[cols - first];
+    for (t, &k) in rows[..cols - first].iter().enumerate() {
+        out[first + t] = k;
+        out[cols - 1 - (first + t)] = k;
+    }
+    (out, beyond)
+}
+
+fn lift_to_valley_floor(rows: &mut [i32], top: i32) -> Option<usize> {
+    let start = rows.iter().position(|&k| k >= VALLEY_FLOOR)?;
+    for k in &mut rows[start..] {
+        *k = (*k).max(VALLEY_FLOOR.min(top));
+    }
+    Some(start)
+}
+
+fn lift_tops_above_valleys(rows: &mut [i32], turns: &[Turn], top: i32) {
+    for (i, peak) in turns.iter().enumerate().filter(|(_, t)| t.top) {
+        let before = turns[..i].iter().rev().find(|t| !t.top);
+        let after = turns[i + 1..].iter().find(|t| !t.top);
+        let valleys = || before.into_iter().chain(after);
+        if valleys().any(|v| peak.height - v.height < 2.0) {
             continue;
         }
-        let before = held[..i].iter().rev().find(|h| h.1 < 0);
-        let after = held[i + 1..].iter().find(|h| h.1 < 0);
-        let valleys: Vec<&(usize, i8, f32)> = before.into_iter().chain(after).collect();
-        if valleys.is_empty() || valleys.iter().any(|h| v - h.2 < 2.0) {
-            continue;
+        if let Some(highest) = valleys().map(|v| rows[v.at]).max() {
+            rows[peak.at] = rows[peak.at].max((highest + 1).min(top));
         }
-        let above = valleys.iter().map(|h| rows[h.0]).max().unwrap_or(0) + 1;
-        rows[t] = rows[t].max(above.min(hr as i32));
     }
-    let m = rows.len();
-    let top = hr as i32;
+}
+
+fn end_of_run(rows: &[i32], start: usize) -> usize {
+    start + rows[start..].iter().take_while(|&&k| k == rows[start]).count() - 1
+}
+
+fn shape_tops(rows: &mut Vec<i32>, top: i32) {
+    let last = rows.len() - 1;
     for _ in 0..top + 2 {
         let mut changed = false;
         let mut t = 1;
-        while t + 1 < m {
+        while t < last {
             let k = rows[t];
-            let mut end = t;
-            while end + 1 < m && rows[end + 1] == k {
-                end += 1;
-            }
-            if end + 1 >= m || !(rows[t - 1] < k && rows[end + 1] < k) {
-                t = end + 1;
-                continue;
-            }
-            let wide = end - t + 1;
-            match wide {
-                2 => {}
-                1 => {
-                    let low = |side: &mut dyn Iterator<Item = &i32>| side.take_while(|v| **v < k).min().copied().unwrap_or(0);
-                    let stands = k - low(&mut rows[..t].iter().rev()).max(low(&mut rows[t + 1..].iter()));
-                    let shoulder = |a: usize, b: Option<usize>| rows[a] == k - 1 && b.is_some_and(|b| rows[b] == k - 1);
-                    let (outer, inner) = (shoulder(t + 1, (t + 2 < m).then_some(t + 2)), shoulder(t - 1, t.checked_sub(2)));
-                    if outer && (stands <= 1 || !inner) {
-                        rows[t + 1] = k;
-                    } else if inner && stands <= 1 {
-                        rows[t - 1] = k;
-                    } else {
-                        rows.insert(t, k);
-                        rows.pop();
-                    }
-                    end = t + 1;
-                    changed = true;
+            let mut end = end_of_run(rows, t);
+            if end < last && rows[t - 1] < k && rows[end + 1] < k {
+                let wide = end - t + 1;
+                changed |= shape_top(rows, t, wide, top);
+                if wide == 1 {
+                    end += 1;
                 }
-                3 if k > VALLEY_FLOOR => {
-                    let at = if rows[end + 1] <= rows[t - 1] { end } else { t };
-                    rows[at] = k - 1;
-                    changed = true;
-                }
-                3 if k < top => {
-                    rows[t] = k + 1;
-                    rows[t + 1] = k + 1;
-                    changed = true;
-                }
-                _ if k < top && wide >= 4 => {
-                    let ring = if wide >= 6 { 2 } else { 1 };
-                    for v in &mut rows[t + ring..=end - ring] {
-                        *v = k + 1;
-                    }
-                    changed = true;
-                }
-                _ if wide >= 4 && k > VALLEY_FLOOR => {
-                    let keep = t + (wide - 2) / 2;
-                    for (i, v) in rows.iter_mut().enumerate().take(end + 1).skip(t) {
-                        if i != keep && i != keep + 1 {
-                            *v = k - 1;
-                        }
-                    }
-                    changed = true;
-                }
-                _ => {}
             }
             t = end + 1;
         }
@@ -428,14 +394,57 @@ fn range_outside(cols: usize, hr: usize, reach: f32) -> (Vec<i32>, i32) {
             break;
         }
     }
-    let mut t = 1;
-    while t + 1 < m {
-        let k = rows[t];
-        let mut end = t;
-        while end + 1 < m && rows[end + 1] == k {
-            end += 1;
+}
+
+fn shape_top(rows: &mut Vec<i32>, t: usize, wide: usize, top: i32) -> bool {
+    let (k, end) = (rows[t], t + wide - 1);
+    match wide {
+        2 => return false,
+        1 => widen_spike(rows, t),
+        3 if k > VALLEY_FLOOR => {
+            let steeper = if rows[end + 1] <= rows[t - 1] { end } else { t };
+            rows[steeper] = k - 1;
         }
-        if end + 1 < m && k > VALLEY_FLOOR && (rows[t - 1] - k) * (rows[end + 1] - k) < 0 {
+        3 if k < top => rows[t..t + 2].fill(k + 1),
+        3 => return false,
+        _ if k < top => {
+            let ring = if wide >= 6 { 2 } else { 1 };
+            rows[t + ring..=end - ring].fill(k + 1);
+        }
+        _ if k > VALLEY_FLOOR => {
+            let keep = t + (wide - 2) / 2;
+            rows[t..keep].fill(k - 1);
+            rows[keep + 2..=end].fill(k - 1);
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn widen_spike(rows: &mut Vec<i32>, t: usize) {
+    let k = rows[t];
+    let low = |side: &mut dyn Iterator<Item = &i32>| side.take_while(|&&v| v < k).min().copied().unwrap_or(0);
+    let stands = k - low(&mut rows[..t].iter().rev()).max(low(&mut rows[t + 1..].iter()));
+    let shoulder = |a: usize, b: Option<usize>| rows[a] == k - 1 && b.is_some_and(|b| rows[b] == k - 1);
+    let outer = shoulder(t + 1, (t + 2 < rows.len()).then_some(t + 2));
+    let inner = shoulder(t - 1, t.checked_sub(2));
+    if outer && (stands <= 1 || !inner) {
+        rows[t + 1] = k;
+    } else if inner && stands <= 1 {
+        rows[t - 1] = k;
+    } else {
+        rows.insert(t, k);
+        rows.pop();
+    }
+}
+
+fn step_long_slopes(rows: &mut [i32]) {
+    let last = rows.len() - 1;
+    let mut t = 1;
+    while t < last {
+        let k = rows[t];
+        let end = end_of_run(rows, t);
+        if end < last && k > VALLEY_FLOOR && (rows[t - 1] - k) * (rows[end + 1] - k) < 0 {
             let down_is_out = rows[end + 1] < k;
             let mut left = end - t + 1;
             let mut at = if down_is_out { end } else { t };
@@ -448,24 +457,6 @@ fn range_outside(cols: usize, hr: usize, reach: f32) -> (Vec<i32>, i32) {
         }
         t = end + 1;
     }
-    let clear = |t: usize| (first + t) as f32 + 0.5 - cx >= reach;
-    if let Some(start) = rows.iter().position(|k| *k >= VALLEY_FLOOR) {
-        for k in &mut rows[start..] {
-            *k = (*k).max(VALLEY_FLOOR.min(hr as i32));
-        }
-        for t in (1..=start).rev() {
-            if clear(t - 1) && rows[t - 1] < rows[t] - 1 {
-                rows[t - 1] = rows[t] - 1;
-            }
-        }
-    }
-    let beyond = rows[cols - first];
-    rows.truncate(cols - first);
-    for (t, k) in rows.iter().enumerate() {
-        out[first + t] = *k;
-        out[cols - 1 - (first + t)] = *k;
-    }
-    (out, beyond)
 }
 
 #[cfg(test)]
@@ -532,10 +523,6 @@ const BLANK: Spec = Spec { glyph: ' ', fg: NO_FG, fg_at: 0.0, bg: BG_SKY, bg_at:
 
 const DOT_BIT: [[u8; 4]; 2] = [[0x01, 0x02, 0x04, 0x40], [0x08, 0x10, 0x20, 0x80]];
 
-fn braille(bits: u8) -> char {
-    char::from_u32(0x2800 + bits as u32).unwrap_or(' ')
-}
-
 struct Scene {
     cols: usize,
     rows: usize,
@@ -570,11 +557,7 @@ fn sky_cover(sc: &Scene) -> Vec<Cover> {
                     in_sun((px - sc.cx).abs(), cy - py, radius, half)
                 })
             });
-            if moon {
-                Cover::Moon
-            } else {
-                Cover::Clear
-            }
+            if moon { Cover::Moon } else { Cover::Clear }
         })
         .collect()
 }
@@ -595,8 +578,30 @@ fn open_sky(sc: &Scene) -> Vec<bool> {
         .collect()
 }
 
+#[derive(Default)]
+struct OpenSky {
+    size: (usize, usize),
+    open: Vec<bool>,
+    cover: Vec<Cover>,
+}
+
+impl OpenSky {
+    fn of((cols, rows): (usize, usize)) -> OpenSky {
+        let size = (cols, rows);
+        if !has_room(cols, rows) {
+            return OpenSky { size, ..OpenSky::default() };
+        }
+        let scene = Scene::new(cols, rows);
+        OpenSky { size, open: open_sky(&scene), cover: sky_cover(&scene) }
+    }
+}
+
+fn has_room(cols: usize, rows: usize) -> bool {
+    rows >= 4 && cols >= 8
+}
+
 pub struct Synthwave {
-    bands: Bands,
+    voices: Voices,
     cols: usize,
     rows: u16,
     sun: f32,
@@ -607,30 +612,29 @@ pub struct Synthwave {
     phase: f32,
     pending: f32,
     since_beat: f32,
-    last: Option<Instant>,
-    last_written: usize,
-    quiet_since: Option<Instant>,
-    presence: f32,
-    quiet_for: f32,
-    silent: bool,
-    palette: Option<(usize, Palette)>,
+    fade: Fade,
+    palette: Palette,
     shown: Vec<(u8, u8)>,
     spec: Vec<Spec>,
     night: Option<NightSky>,
-    open: (usize, usize, Vec<bool>, Vec<Cover>),
+    sky: OpenSky,
     marks: Vec<Mark>,
 }
 
 impl Default for Synthwave {
     fn default() -> Self {
-        Synthwave::new()
+        Synthwave::painted(&synthwave_colors(), None)
     }
 }
 
 impl Synthwave {
-    pub fn new() -> Synthwave {
+    pub fn moonlit() -> Synthwave {
+        Synthwave::painted(&synthmoonwave_colors(), Some(NightSky::new()))
+    }
+
+    fn painted(colors: &SynthColors, night: Option<NightSky>) -> Synthwave {
         Synthwave {
-            bands: Bands::new(),
+            voices: Voices::default(),
             cols: 0,
             rows: 0,
             sun: 0.0,
@@ -641,107 +645,45 @@ impl Synthwave {
             phase: 0.0,
             pending: 0.0,
             since_beat: 0.0,
-            last: None,
-            last_written: 0,
-            quiet_since: None,
-            presence: 0.0,
-            quiet_for: SILENCE_HOLD,
-            silent: true,
-            palette: None,
+            fade: Fade::default(),
+            palette: Palette::new(colors),
             shown: Vec::new(),
             spec: Vec::new(),
-            night: None,
-            open: (0, 0, Vec::new(), Vec::new()),
+            night,
+            sky: OpenSky::default(),
             marks: Vec::new(),
         }
     }
 
-    pub fn moonlit() -> Synthwave {
-        Synthwave { night: Some(NightSky::new()), ..Synthwave::new() }
-    }
-
-    pub fn use_colors(&mut self, key: usize, colors: impl FnOnce() -> SynthColors) {
-        if self.palette.as_ref().map(|p| p.0) != Some(key) {
-            self.palette = Some((key, Palette::new(&colors())));
+    fn go_dark(&mut self) {
+        self.sun = 0.0;
+        self.bass = 0.0;
+        self.glow = [0.0; GLOW_RINGS];
+        self.ridge = 0.0;
+        self.road = 0.0;
+        self.pending = 0.0;
+        for voice in &mut self.voices.voices {
+            voice.hush();
         }
     }
 
-    pub fn is_active(&self) -> bool {
-        if self.silent {
-            return self.presence > 0.0;
+    fn move_night(&mut self, seed: u64, dt: f32) {
+        let Some(night) = &mut self.night else { return };
+        let size = (self.cols, self.rows as usize);
+        if self.sky.size != size {
+            self.sky = OpenSky::of(size);
         }
-        true
-    }
-
-    pub fn hold(&mut self, now: Instant) {
-        self.last = Some(now);
-        self.quiet_since = None;
-    }
-
-    pub fn update(&mut self, tap: &Tap, cols: usize, rows: u16, seed: u64, now: Instant) {
-        let cols = cols.max(1);
-        self.bands.layout(tap.rate().max(1));
-        self.cols = cols;
-        self.rows = rows;
-        let dt = self.last.map(|t| now.saturating_duration_since(t).as_secs_f32());
-        if dt.is_some_and(|dt| dt < MIN_STEP) {
-            return;
+        if !self.sky.open.is_empty() {
+            let sky = Sky { cols: size.0, rows: self.sky.open.len() / size.0, open: &self.sky.open, cover: &self.sky.cover };
+            night.update(&sky, seed, dt, !self.fade.is_silent());
         }
-        let dt = dt.unwrap_or(0.0).min(0.25);
-        self.last = Some(now);
-
-        let written = tap.written();
-        if written != self.last_written {
-            self.last_written = written;
-            self.quiet_since = None;
-        } else if self.quiet_since.is_none() {
-            self.quiet_since = Some(now);
+        if self.fade.is_gone() {
+            night.calm();
         }
-        let stale = written == 0 || self.quiet_since.is_some_and(|t| now.saturating_duration_since(t) >= STALE);
-
-        let quiet = self.bands.update(tap, dt, stale);
-        self.quiet_for = if quiet { (self.quiet_for + dt).min(10.0) } else { 0.0 };
-        self.silent = self.quiet_for >= SILENCE_HOLD;
-        if self.silent {
-            self.presence = (self.presence - dt / FADE_OUT).max(0.0);
-            if self.presence <= 0.0 {
-                self.sun = 0.0;
-                self.bass = 0.0;
-                self.glow = [0.0; GLOW_RINGS];
-                self.ridge = 0.0;
-                self.road = 0.0;
-                self.pending = 0.0;
-                for voice in &mut self.bands.voices {
-                    voice.hush();
-                }
-            }
-        } else {
-            self.presence = (self.presence + dt / FADE_IN).min(1.0);
-        }
-        if let Some(night) = &mut self.night {
-            let size = (cols, rows as usize);
-            if (self.open.0, self.open.1) != size {
-                let (open, cover) = if size.1 >= 4 && size.0 >= 8 {
-                    let sc = Scene::new(size.0, size.1);
-                    (open_sky(&sc), sky_cover(&sc))
-                } else {
-                    (Vec::new(), Vec::new())
-                };
-                self.open = (size.0, size.1, open, cover);
-            }
-            if !self.open.2.is_empty() {
-                let sky = Sky { cols, rows: self.open.2.len() / cols, open: &self.open.2, cover: &self.open.3 };
-                night.update(&sky, seed, dt, !self.silent);
-            }
-            if self.silent && self.presence <= 0.0 {
-                night.calm();
-            }
-        }
-        self.step(dt);
     }
 
     fn step(&mut self, dt: f32) {
-        let voices = &self.bands.voices;
+        let voices = &self.voices.voices;
         let fall = |tau: f32| (-dt / tau).exp();
         if voices[SUN].hit > 0.0 {
             self.sun = self.sun.max(0.55 + 0.45 * voices[SUN].hit);
@@ -764,68 +706,10 @@ impl Synthwave {
         let moved = self.pending * (1.0 - (-dt / STEP_EASE).exp());
         self.pending -= moved;
         self.phase += moved;
-        if self.since_beat > CRAWL_AFTER && !self.silent {
+        if self.since_beat > CRAWL_AFTER && !self.fade.is_silent() {
             self.phase += CRAWL * dt;
         }
         self.phase = self.phase.rem_euclid(1.0);
-    }
-
-    pub fn paint(&mut self, buf: &mut Buffer, area: Rect) {
-        let area = area.intersection(buf.area);
-        let Some((_, palette)) = &self.palette else { return };
-        if area.is_empty() || area.width as usize != self.cols || area.height != self.rows {
-            return;
-        }
-        let (cols, rows) = (area.width as usize, area.height as usize);
-        let width = buf.area.width as usize;
-        let mut put = |x: usize, y: usize, glyph: char, fg: Color, bg: Color| {
-            let cell = &mut buf.content[(y - buf.area.y as usize) * width + (x - buf.area.x as usize)];
-            cell.reset();
-            if glyph != ' ' {
-                cell.set_char(glyph);
-            }
-            cell.fg = fg;
-            cell.bg = bg;
-        };
-        let shows = fade_curve(self.presence);
-        if shows <= 0.0 || rows < 4 || cols < 8 {
-            for y in 0..rows {
-                for c in 0..cols {
-                    put(area.x as usize + c, area.y as usize + y, ' ', palette.ground, palette.ground);
-                }
-            }
-            self.shown.clear();
-            return;
-        }
-
-        let scene = Scene::new(cols, rows);
-        if let Some(night) = &self.night {
-            night.marks(&mut self.marks);
-        }
-        let mut spec = std::mem::take(&mut self.spec);
-        spec.clear();
-        spec.resize(cols * rows, BLANK);
-        self.compose(&scene, &mut spec);
-
-        if self.shown.len() != cols * rows {
-            self.shown = vec![(255, 0); cols * rows];
-        }
-        let level = |v: f32, n: usize| ((v * n as f32 + 0.5) as usize).min(n);
-        for y in 0..rows {
-            for c in 0..cols {
-                let i = y * cols + c;
-                let s = spec[i];
-                let want = level(s.bg_at * shows, BG_LV);
-                let bg = palette.bg[s.bg as usize][sticky(&mut self.shown[i], s.bg, want, BG_LV)];
-                let strength = s.fg_at * shows;
-                if s.glyph != ' ' && s.fg != NO_FG && strength >= 0.10 {
-                    put(area.x as usize + c, area.y as usize + y, s.glyph, palette.fg[s.fg as usize][level(strength, FG_LV)], bg);
-                } else {
-                    put(area.x as usize + c, area.y as usize + y, ' ', bg, bg);
-                }
-            }
-        }
-        self.spec = spec;
     }
 
     fn compose(&self, sc: &Scene, spec: &mut [Spec]) {
@@ -852,7 +736,7 @@ impl Synthwave {
             }
         }
 
-        if self.night.is_some() && self.open.0 == cols && self.open.1 == sc.rows {
+        if self.night.is_some() && self.sky.size == (cols, sc.rows) {
             for m in &self.marks {
                 let cell = &mut spec[m.y * cols + m.x];
                 cell.glyph = m.glyph;
@@ -1017,7 +901,7 @@ impl Synthwave {
                     let cell = &mut spec[row * cols + col as usize];
                     *cell = Spec { glyph, fg: FG_LINE, fg_at: 0.50 + 0.35 * flash, ..*cell };
                 } else {
-                    #[allow(clippy::needless_range_loop, reason = "t is the dot row: an index into each DOT_BIT row and a position along the line")]
+                    #[expect(clippy::needless_range_loop)]
                     for t in 0..4 {
                         let (a, b) = (x_of(j as f32 + t as f32 / 4.0) * 2.0, x_of(j as f32 + (t as f32 + 1.0) / 4.0) * 2.0);
                         let (lo, hi) = (a.min(b).floor() as i32, (a.max(b).ceil() as i32 - 1).max(a.min(b).floor() as i32));
@@ -1058,7 +942,7 @@ impl Synthwave {
 
     #[cfg(test)]
     pub fn presence(&self) -> f32 {
-        self.presence
+        self.fade.presence()
     }
 
     #[cfg(test)]
@@ -1077,16 +961,72 @@ impl Synthwave {
     }
 }
 
+impl Picture for Synthwave {
+    fn is_active(&self) -> bool {
+        !self.fade.is_gone()
+    }
+
+    fn hold(&mut self, now: Instant) {
+        self.fade.hold(now);
+    }
+
+    fn update(&mut self, tap: &Tap, columns: usize, rows: u16, seed: u64, now: Instant) {
+        (self.cols, self.rows) = (columns.max(1), rows);
+        self.voices.layout(tap.rate().max(1));
+        let Some(Step { dt, stale }) = self.fade.step(tap, now) else { return };
+        let quiet = self.voices.update(tap, dt, stale);
+        self.fade.hear(quiet, dt);
+        if self.fade.is_gone() {
+            self.go_dark();
+        }
+        self.move_night(seed, dt);
+        self.step(dt);
+    }
+
+    fn paint(&mut self, buf: &mut Buffer, area: Rect) {
+        let Some(mut canvas) = Canvas::new(buf, area, self.cols, self.rows) else { return };
+        let (cols, rows) = (self.cols, self.rows as usize);
+        let shows = self.fade.shows();
+        if shows <= 0.0 || !has_room(cols, rows) {
+            canvas.fill(self.palette.ground);
+            self.shown.clear();
+            return;
+        }
+
+        let scene = Scene::new(cols, rows);
+        if let Some(night) = &self.night {
+            night.marks(&mut self.marks);
+        }
+        let mut spec = std::mem::take(&mut self.spec);
+        spec.clear();
+        spec.resize(cols * rows, BLANK);
+        self.compose(&scene, &mut spec);
+
+        if self.shown.len() != cols * rows {
+            self.shown = vec![(255, 0); cols * rows];
+        }
+        for y in 0..rows {
+            for c in 0..cols {
+                let i = y * cols + c;
+                let s = spec[i];
+                let want = step_of(s.bg_at * shows, BG_LV);
+                let bg = self.palette.bg[s.bg as usize][sticky(&mut self.shown[i], s.bg, want, BG_LV)];
+                let strength = s.fg_at * shows;
+                if s.glyph != ' ' && s.fg != NO_FG && strength >= 0.10 {
+                    canvas.put(c, y, s.glyph, self.palette.fg[s.fg as usize][step_of(strength, FG_LV)], bg);
+                } else {
+                    canvas.put(c, y, ' ', bg, bg);
+                }
+            }
+        }
+        self.spec = spec;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spectrum::Tap;
-
-    #[test]
-    fn a_fade_is_eased_at_both_ends() {
-        assert_eq!((fade_curve(0.0), fade_curve(1.0)), (0.0, 1.0));
-        assert!(fade_curve(0.05) < 0.01 && fade_curve(0.95) > 0.99);
-    }
+    use std::time::Duration;
 
     #[test]
     fn the_visualizer_never_draws_the_marks_that_look_ugly() {
@@ -1108,7 +1048,9 @@ mod tests {
         }
         assert!(!code.contains("Color::Rgb"), "a color made here");
         assert!(!code.contains("Color::Indexed"), "a color made here");
-        let hex_literal = |s: &str| s.match_indices("0x").any(|(i, _)| s[i + 2..].chars().take_while(|c| c.is_ascii_hexdigit() || *c == '_').filter(|c| *c != '_').count() == 6);
+        let hex_literal = |s: &str| {
+            s.match_indices("0x").any(|(i, _)| s[i + 2..].chars().take_while(|c| c.is_ascii_hexdigit() || *c == '_').filter(|c| *c != '_').count() == 6)
+        };
         assert!(!hex_literal(code), "a six-digit color literal");
     }
 
@@ -1132,7 +1074,7 @@ mod tests {
 
     impl Run {
         fn new(size: (usize, u16), seed: u64) -> Run {
-            Run { tap: Tap::new(), sw: Synthwave::new(), clock: Instant::now() + Duration::from_secs(5), t: 0.0, size, seed }
+            Run { tap: Tap::new(), sw: Synthwave::default(), clock: Instant::now() + Duration::from_secs(5), t: 0.0, size, seed }
         }
 
         fn frame(&mut self, signal: Option<&dyn Fn(f32) -> f32>) {
@@ -1160,7 +1102,6 @@ mod tests {
         }
 
         fn picture(&mut self) -> Buffer {
-            self.sw.use_colors(OWN_COLORS, crate::theme::synthwave_colors);
             let area = Rect::new(0, 0, self.size.0 as u16, self.size.1);
             let mut buf = Buffer::empty(area);
             self.sw.paint(&mut buf, area);
@@ -1325,7 +1266,11 @@ mod tests {
             let now = run.sw.phase();
             let d = (now - last).rem_euclid(1.0);
             let d = if d > 0.5 { 0.0 } else { d };
-            if d < 0.004 { still += 1 } else { moved += 1 }
+            if d < 0.004 {
+                still += 1;
+            } else {
+                moved += 1;
+            }
             traveled += d;
             last = now;
         }
@@ -1435,7 +1380,7 @@ mod tests {
     fn synthwave_parts_report() {
         let bytes = std::fs::read(std::env::var("SYNTH_AUDIO").unwrap()).unwrap();
         let audio: Vec<f32> = bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
-        let (tap, mut sw) = (Tap::new(), Synthwave::new());
+        let (tap, mut sw) = (Tap::new(), Synthwave::default());
         let mut clock = Instant::now() + Duration::from_secs(5);
         let (mut sum, mut most, mut hits, mut frames) = ([0.0f32; VOICES], [0.0f32; VOICES], [0usize; VOICES], 0);
         for f in 0..audio.len() / 1600 {
@@ -1450,7 +1395,7 @@ mod tests {
             for (i, v) in sw.parts().into_iter().enumerate() {
                 sum[i] += v;
                 most[i] = most[i].max(v);
-                hits[i] += (sw.bands.voices[i].hit > 0.0) as usize;
+                hits[i] += (sw.voices.voices[i].hit > 0.0) as usize;
             }
         }
         let secs = frames as f32 / 30.0;
@@ -1490,7 +1435,6 @@ mod tests {
                 let mut seen = false;
                 for _ in 0..15 {
                     run.frame(Some(&drums));
-                    run.sw.use_colors(MOON_COLORS, crate::theme::synthmoonwave_colors);
                     let area = Rect::new(0, 0, size.0 as u16, size.1);
                     let mut buf = Buffer::empty(area);
                     run.sw.paint(&mut buf, area);
@@ -1589,7 +1533,6 @@ mod tests {
             other => panic!("not a plain color: {other:?}"),
         };
         let painted = |sw: &mut Synthwave| {
-            sw.use_colors(OWN_COLORS, crate::theme::synthwave_colors);
             let area = Rect::new(0, 0, cols as u16, rows);
             let mut buf = Buffer::empty(area);
             sw.paint(&mut buf, area);
@@ -1606,7 +1549,7 @@ mod tests {
             }
             text
         };
-        let (tap, mut sw) = (Tap::new(), Synthwave::new());
+        let (tap, mut sw) = (Tap::new(), Synthwave::default());
         let mut clock = Instant::now() + Duration::from_secs(5);
         for f in 0..audio.len() / 1600 {
             let mut w = tap.writer();
@@ -1621,7 +1564,8 @@ mod tests {
             if std::env::var("SYNTH_CYCLE").is_ok() {
                 fs::write(format!("{out}/frame_{f:05}.cells"), text).unwrap();
                 let mut cap = fs::OpenOptions::new().create(true).append(true).open(format!("{out}/captions.txt")).unwrap();
-                std::io::Write::write_all(&mut cap, format!("Synthwave  {:.1}s  swell {:.2}  grid {:.2}\n", now, sw.sun_swell(), sw.phase()).as_bytes()).unwrap();
+                std::io::Write::write_all(&mut cap, format!("Synthwave  {:.1}s  swell {:.2}  grid {:.2}\n", now, sw.sun_swell(), sw.phase()).as_bytes())
+                    .unwrap();
                 continue;
             }
             for &m in &moments {

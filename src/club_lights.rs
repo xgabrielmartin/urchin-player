@@ -5,12 +5,10 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Color;
 
-use crate::bokeh::{
-    fade_curve, hash01, pace_for, sticky, Bands, Tempo, AT_REST, BPM_REF, CLASSES, FADE_IN, FADE_OUT, MIN_STEP, PACE_TAU, PULSE_ATTACK, PULSE_FALL,
-    SILENCE_HOLD, SONG_SHARE, STALE,
-};
+use crate::bands::{BPM_REF, Bands, CLASSES, Tempo, ease_leads, loudest};
+use crate::picture::{AT_REST, Canvas, Fade, Picture, Step, hash01, sticky};
 use crate::spectrum::Tap;
-use crate::theme::{club_lights_colors, ClubLightsColors};
+use crate::theme::{ClubLightsColors, club_lights_colors};
 
 const BEATS_PER_SWING: f32 = 4.0;
 const SWAY_DEG: f32 = 26.0;
@@ -25,11 +23,7 @@ const LEVELS: [f32; 8] = [0.0, 12.0, 30.0, 56.0, 92.0, 138.0, 196.0, 255.0];
 
 const BEAM_BASE: f32 = 0.50;
 const BEAM_PULSE: f32 = 0.90;
-const LEADERS: usize = 3;
-const LEAD_MIN: f32 = 0.15;
 const LEAD_LIFT: f32 = 0.25;
-const LEAD_RISE: f32 = 20.0;
-const LEAD_FALL: f32 = 8.0;
 const HAZE_SHARE: f32 = 0.42;
 const SEQUIN_BASE: f32 = 0.42;
 const SEQUIN_GAIN: f32 = 0.58;
@@ -121,7 +115,6 @@ pub struct ClubLights {
     look: Look,
     bands: Bands,
     tempo: Tempo,
-    pace: f32,
     turns: f64,
     time: f32,
     columns: usize,
@@ -132,27 +125,15 @@ pub struct ClubLights {
     cells: Vec<Sequin>,
     cells_for: (usize, usize, u64),
     shown: Vec<[u8; 6]>,
-    last: Option<Instant>,
-    last_written: usize,
-    quiet_since: Option<Instant>,
-    presence: f32,
-    quiet_for: f32,
-    silent: bool,
+    fade: Fade,
 }
 
 impl Default for ClubLights {
     fn default() -> Self {
-        ClubLights::new()
-    }
-}
-
-impl ClubLights {
-    pub fn new() -> ClubLights {
         ClubLights {
             look: Look::from(club_lights_colors()),
-            bands: Bands::new(),
-            tempo: Tempo::new(),
-            pace: 1.0,
+            bands: Bands::default(),
+            tempo: Tempo::default(),
             turns: 0.0,
             time: 0.0,
             columns: 0,
@@ -163,71 +144,12 @@ impl ClubLights {
             cells: Vec::new(),
             cells_for: (0, 0, 0),
             shown: Vec::new(),
-            last: None,
-            last_written: 0,
-            quiet_since: None,
-            presence: 0.0,
-            quiet_for: SILENCE_HOLD,
-            silent: true,
+            fade: Fade::default(),
         }
     }
+}
 
-    pub fn is_active(&self) -> bool {
-        let fading = if self.silent { self.presence > 0.0 } else { self.presence < 1.0 };
-        fading || self.pulse.iter().any(|&p| p > AT_REST)
-    }
-
-    pub fn hold(&mut self, now: Instant) {
-        self.last = Some(now);
-        self.quiet_since = None;
-    }
-
-    pub fn update(&mut self, tap: &Tap, columns: usize, rows: u16, seed: u64, now: Instant) {
-        (self.columns, self.rows, self.seed) = (columns.max(1), rows.max(1), seed);
-        let dt = self.last.map(|t| now.saturating_duration_since(t).as_secs_f32());
-        if dt.is_some_and(|dt| dt < MIN_STEP) {
-            return;
-        }
-        let dt = dt.unwrap_or(0.0).min(0.25);
-        self.last = Some(now);
-
-        let written = tap.written();
-        if written != self.last_written {
-            self.last_written = written;
-            self.quiet_since = None;
-        } else if self.quiet_since.is_none() {
-            self.quiet_since = Some(now);
-        }
-        let stale = written == 0 || self.quiet_since.is_some_and(|t| now.saturating_duration_since(t) >= STALE);
-
-        let quiet = self.bands.update(tap, dt, stale);
-        self.quiet_for = if quiet { (self.quiet_for + dt).min(10.0) } else { 0.0 };
-        self.silent = self.quiet_for >= SILENCE_HOLD;
-        self.tempo.update(dt, &self.bands.db, quiet, self.silent);
-        if self.silent {
-            self.presence = (self.presence - dt / FADE_OUT).max(0.0);
-        } else {
-            self.presence = (self.presence + dt / FADE_IN).min(1.0);
-        }
-
-        self.time += dt;
-        self.pace += (pace_for(self.tempo.bpm) - self.pace) * (1.0 - (-dt / PACE_TAU).exp());
-        self.turns += (dt * self.pace * BPM_REF / 60.0 / BEATS_PER_SWING) as f64;
-
-        let up = 1.0 - (-dt / PULSE_ATTACK).exp();
-        for c in 0..CLASSES {
-            let want = ((1.0 - SONG_SHARE) * self.bands.target[c] + SONG_SHARE * self.bands.loudness).clamp(0.0, 1.0);
-            let p = self.pulse[c];
-            self.pulse[c] = if want > p { p + (want - p) * up } else { want.max(p - PULSE_FALL * dt) };
-        }
-        let mut order: Vec<usize> = (0..CLASSES).collect();
-        order.sort_by(|&a, &b| self.pulse[b].total_cmp(&self.pulse[a]));
-        for (rank, &c) in order.iter().enumerate() {
-            let (to, rate) = if rank < LEADERS && self.pulse[c] >= LEAD_MIN { (1.0, LEAD_RISE) } else { (0.0, LEAD_FALL) };
-            self.lead[c] += (to - self.lead[c]) * (1.0 - (-rate * dt).exp());
-        }
-    }
-
+impl ClubLights {
     fn beams(&self, cols: usize) -> Vec<Beam> {
         let order = beams_for(cols);
         let n = order.len();
@@ -253,34 +175,54 @@ impl ClubLights {
             .collect()
     }
 
-    pub fn paint(&mut self, buf: &mut Buffer, area: Rect) {
-        let area = area.intersection(buf.area);
-        if area.is_empty() || area.width as usize != self.columns || area.height != self.rows {
-            return;
-        }
-        let (cols, rows) = (self.columns, area.height as usize);
-        let width = buf.area.width as usize;
-        let mut put = |x: usize, y: usize, glyph: char, fg: Color, bg: Color| {
-            let cell = &mut buf.content[(y - buf.area.y as usize) * width + (x - buf.area.x as usize)];
-            cell.reset();
-            if glyph != ' ' {
-                cell.set_char(glyph);
-            }
-            cell.fg = fg;
-            cell.bg = bg;
-        };
+    #[cfg(test)]
+    pub fn pulses(&self) -> [f32; CLASSES] {
+        self.pulse
+    }
+
+    #[cfg(test)]
+    pub fn presence(&self) -> f32 {
+        self.fade.presence()
+    }
+
+    #[cfg(test)]
+    pub fn swing(&self) -> (f32, f32, f64) {
+        (self.tempo.bpm, self.tempo.pace, self.turns)
+    }
+}
+
+impl Picture for ClubLights {
+    fn is_active(&self) -> bool {
+        self.fade.is_moving() || self.pulse.iter().any(|&p| p > AT_REST)
+    }
+
+    fn hold(&mut self, now: Instant) {
+        self.fade.hold(now);
+    }
+
+    fn update(&mut self, tap: &Tap, columns: usize, rows: u16, seed: u64, now: Instant) {
+        (self.columns, self.rows, self.seed) = (columns.max(1), rows.max(1), seed);
+        let Some(Step { dt, stale }) = self.fade.step(tap, now) else { return };
+        let quiet = self.bands.update(tap, dt, stale);
+        self.fade.hear(quiet, dt);
+        self.tempo.update(dt, &self.bands.db, quiet, self.fade.is_silent());
+
+        self.time += dt;
+        self.turns += (dt * self.tempo.pace * BPM_REF / 60.0 / BEATS_PER_SWING) as f64;
+        self.bands.push(&mut self.pulse, dt);
+        ease_leads(&mut self.lead, &loudest(&self.pulse), dt);
+    }
+
+    fn paint(&mut self, buf: &mut Buffer, area: Rect) {
+        let Some(mut canvas) = Canvas::new(buf, area, self.columns, self.rows) else { return };
+        let (cols, rows) = (self.columns, self.rows as usize);
         let rgb = |c: [f32; 3]| Color::Rgb(c[0].round().clamp(0.0, 255.0) as u8, c[1].round().clamp(0.0, 255.0) as u8, c[2].round().clamp(0.0, 255.0) as u8);
         let (ground_rgb, hues) = (self.look.ground, self.look.hues);
-        let ground = rgb(ground_rgb);
 
-        let shows = fade_curve(self.presence);
+        let shows = self.fade.shows();
         if shows <= 0.0 {
             self.shown.clear();
-            for y in 0..rows {
-                for c in 0..cols {
-                    put(area.x as usize + c, area.y as usize + y, ' ', ground, ground);
-                }
-            }
+            canvas.fill(rgb(ground_rgb));
             return;
         }
 
@@ -333,21 +275,23 @@ impl ClubLights {
                 let (mut fg, mut bg) = ([0.0f32; 3], [0.0f32; 3]);
                 for k in 0..3 {
                     bg[k] = ground_rgb[k] * wall + 255.0 * light[k] * HAZE_SHARE + hot;
-                    fg[k] = ground_rgb[k] * wall + 255.0 * (light[k] * (SEQUIN_BASE + SEQUIN_GAIN * sparkle) + own[k] / 255.0 * (GLOW_LOW + GLOW_HIGH * dots)) + hot;
+                    fg[k] = ground_rgb[k] * wall
+                        + 255.0 * (light[k] * (SEQUIN_BASE + SEQUIN_GAIN * sparkle) + own[k] / 255.0 * (GLOW_LOW + GLOW_HIGH * dots))
+                        + hot;
                     bg[k] = ground_rgb[k] + (bg[k] - ground_rgb[k]) * shows;
                     fg[k] = ground_rgb[k] + (fg[k] - ground_rgb[k]) * shows;
                 }
                 let mut glyph = cell.glyph;
-                if y == 0 {
-                    if let Some(i) = lamp_of(x) {
-                        let b = &beams[i];
-                        let hit = ((b.gain - BEAM_BASE) / BEAM_PULSE).clamp(0.0, 1.0);
-                        for k in 0..3 {
-                            let lamp = b.color[k] * 255.0 * (0.55 + 0.45 * hit) + 70.0 * hit;
-                            fg[k] = ground_rgb[k] + (lamp - ground_rgb[k]) * shows;
-                        }
-                        glyph = '▀';
+                if y == 0
+                    && let Some(i) = lamp_of(x)
+                {
+                    let b = &beams[i];
+                    let hit = ((b.gain - BEAM_BASE) / BEAM_PULSE).clamp(0.0, 1.0);
+                    for k in 0..3 {
+                        let lamp = b.color[k] * 255.0 * (0.55 + 0.45 * hit) + 70.0 * hit;
+                        fg[k] = ground_rgb[k] + (lamp - ground_rgb[k]) * shows;
                     }
+                    glyph = '▀';
                 }
                 let state = &mut self.shown[y * cols + x];
                 let mut out = [[0.0f32; 3]; 2];
@@ -362,24 +306,9 @@ impl ClubLights {
                         out[0][k] = LEVELS[lf];
                     }
                 }
-                put(area.x as usize + x, area.y as usize + y, glyph, rgb(out[0]), rgb(out[1]));
+                canvas.put(x, y, glyph, rgb(out[0]), rgb(out[1]));
             }
         }
-    }
-
-    #[cfg(test)]
-    pub fn pulses(&self) -> [f32; CLASSES] {
-        self.pulse
-    }
-
-    #[cfg(test)]
-    pub fn presence(&self) -> f32 {
-        self.presence
-    }
-
-    #[cfg(test)]
-    pub fn swing(&self) -> (f32, f32, f64) {
-        (self.tempo.bpm, self.pace, self.turns)
     }
 }
 
@@ -434,7 +363,7 @@ mod tests {
     fn playing(size: (usize, u16)) -> (ClubLights, Tap) {
         let tap = Tap::new();
         tap.set_rate(48_000);
-        let mut s = ClubLights::new();
+        let mut s = ClubLights::default();
         let mut clock = Instant::now();
         run(&mut s, &tap, size, 0.0, 1.5, music, &mut clock);
         (s, tap)
@@ -482,7 +411,7 @@ mod tests {
 
     #[test]
     fn nothing_played_is_one_flat_color() {
-        let (tap, mut s) = (Tap::new(), ClubLights::new());
+        let (tap, mut s) = (Tap::new(), ClubLights::default());
         s.update(&tap, 85, 12, 7, Instant::now());
         let buf = painted(&mut s, (85, 12));
         let flat = rgb_color_of(Look::from(club_lights_colors()).ground);
@@ -520,7 +449,7 @@ mod tests {
     fn every_sequin_keeps_its_character_for_the_whole_song() {
         let tap = Tap::new();
         tap.set_rate(48_000);
-        let mut s = ClubLights::new();
+        let mut s = ClubLights::default();
         let mut clock = Instant::now();
         let mut first: Option<Vec<String>> = None;
         for step in 0..10 {
@@ -554,7 +483,7 @@ mod tests {
     fn the_beams_swing() {
         let tap = Tap::new();
         tap.set_rate(48_000);
-        let mut s = ClubLights::new();
+        let mut s = ClubLights::default();
         let mut clock = Instant::now();
         run(&mut s, &tap, (120, 24), 0.0, 1.0, music, &mut clock);
         let spots = |s: &mut ClubLights| {
@@ -571,7 +500,7 @@ mod tests {
     fn swings_over(bpm: f32, warm: f32, secs: f32) -> (f32, f64) {
         let tap = Tap::new();
         tap.set_rate(48_000);
-        let mut s = ClubLights::new();
+        let mut s = ClubLights::default();
         let mut clock = Instant::now();
         run(&mut s, &tap, (85, 12), 0.0, warm, at_tempo(bpm), &mut clock);
         let (_, _, before) = s.swing();
@@ -599,7 +528,7 @@ mod tests {
     fn without_a_beat_it_swings_as_at_120() {
         let tap = Tap::new();
         tap.set_rate(48_000);
-        let mut s = ClubLights::new();
+        let mut s = ClubLights::default();
         let mut clock = Instant::now();
         let tone = |t: f32| {
             let n = (t as f64 * 48_000.0).round();
@@ -612,7 +541,7 @@ mod tests {
 
     #[test]
     fn each_range_lights_its_own_beam() {
-        let (tap, mut s) = (Tap::new(), ClubLights::new());
+        let (tap, mut s) = (Tap::new(), ClubLights::default());
         tap.set_rate(48_000);
         let mut clock = Instant::now();
         run(&mut s, &tap, (85, 12), 0.0, 1.5, |t| 0.5 * (TAU * 60.0 * t).sin(), &mut clock);
@@ -665,7 +594,7 @@ mod tests {
     fn a_redraw_that_comes_too_soon_changes_nothing() {
         let tap = Tap::new();
         tap.set_rate(48_000);
-        let mut s = ClubLights::new();
+        let mut s = ClubLights::default();
         let mut clock = Instant::now();
         run(&mut s, &tap, (85, 12), 0.0, 1.0, music, &mut clock);
         let (before, turns) = (s.pulses(), s.swing().2);
@@ -679,7 +608,7 @@ mod tests {
         let a = |seed: u64| {
             let tap = Tap::new();
             tap.set_rate(48_000);
-            let mut s = ClubLights::new();
+            let mut s = ClubLights::default();
             let mut clock = Instant::now();
             for f in 0..45 {
                 let mut w = tap.writer();
@@ -700,7 +629,7 @@ mod tests {
     fn few_cells_change_from_one_frame_to_the_next() {
         let tap = Tap::new();
         tap.set_rate(48_000);
-        let mut s = ClubLights::new();
+        let mut s = ClubLights::default();
         let mut clock = Instant::now();
         run(&mut s, &tap, (85, 12), 0.0, 2.0, music, &mut clock);
         let mut prev = painted(&mut s, (85, 12));

@@ -1,4 +1,11 @@
-use super::*;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+use super::{Action, App, MENUS, OpenButton, OpenMode, Overlay, Target, View, menu_title_x};
+use crate::fsx::{self, Kind};
+use crate::scopes;
 
 impl App {
     pub(super) fn p_key(&mut self) {
@@ -15,14 +22,8 @@ impl App {
 
     pub fn on_key(&mut self, k: KeyEvent) {
         self.touch_resume_solo();
-        self.toolbar_woken = true;
-        let k = match (k.code, k.modifiers.contains(KeyModifiers::CONTROL)) {
-            (KeyCode::Char('p'), true) => KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
-            (KeyCode::Char('n'), true) => KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
-            (KeyCode::Char('b'), true) => KeyEvent::new(KeyCode::Left, KeyModifiers::NONE),
-            (KeyCode::Char('f'), true) => KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
-            _ => k,
-        };
+        self.bars.toolbar_woken = true;
+        let k = arrows_for_emacs_keys(k);
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let alt = k.modifiers.contains(KeyModifiers::ALT);
 
@@ -30,173 +31,182 @@ impl App {
             self.quit = true;
             return;
         }
-
-        if let Some(m) = self.menu.as_mut() {
-            let len = m.items.len();
-            let step = |from: usize, d: isize, items: &Vec<MenuItem>| {
-                let mut i = from as isize;
-                for _ in 0..len {
-                    i = (i + d).rem_euclid(len as isize);
-                    if items[i as usize].action.is_some() {
-                        break;
-                    }
-                }
-                i as usize
-            };
-            if let (KeyCode::Tab | KeyCode::BackTab, Some(t)) = (k.code, m.title_index) {
-                self.menu = None;
-                self.key_focus = Some(Target::Menu(t));
-                self.focus_step(if k.code == KeyCode::Tab { 1 } else { -1 });
-                return;
-            }
-            if let Some(id) = self.hovered_my_preset() {
-                match k.code {
-                    KeyCode::Delete => {
-                        let at = self.menu.as_ref().and_then(|m| m.hover).unwrap_or(0);
-                        self.eq_delete_preset(id);
-                        self.eq_preset_menu();
-                        if let Some(m) = self.menu.as_mut() {
-                            let len = m.items.len();
-                            m.hover = (at..len).chain((0..at).rev()).find(|&i| m.items[i].action.is_some());
-                        }
-                        return;
-                    }
-                    KeyCode::F(2) => return self.eq_rename_preset(id),
-                    KeyCode::Char('m') | KeyCode::Menu => return self.run(Action::EqMyPresetMenu(id)),
-                    _ => {}
-                }
-            }
-            let Some(m) = self.menu.as_mut() else { return };
-            match k.code {
-                KeyCode::Esc => self.put_away_menu_bar(),
-                KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => m.hover = Some(step(m.hover.unwrap_or(len - 1), 1, &m.items)),
-                KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => m.hover = Some(step(m.hover.unwrap_or(0), -1, &m.items)),
-                KeyCode::Left | KeyCode::Right => {
-                    if let Some(t) = m.title_index {
-                        let n = MENUS.len();
-                        let next = if k.code == KeyCode::Left { (t + n - 1) % n } else { (t + 1) % n };
-                        let x = menu_title_x(next);
-                        self.open_menu(next, x);
-                    }
-                }
-                KeyCode::Enter | KeyCode::Char(' ') => {
-                    if let Some(a) = m.hover.and_then(|h| m.items[h].action.clone()) {
-                        self.run(a);
-                    }
-                }
-                _ => {}
-            }
-            return;
+        if self.menu.is_some() {
+            return self.menu_key(k);
         }
-
         if self.overlay.is_some() {
-            self.overlay_key(k);
+            return self.overlay_key(k);
+        }
+        if self.viz.takes_keys && self.scope_key(k) {
             return;
         }
-
-        if self.scope_keys {
-            match self.scope_mode() {
-                Some(mode) => match self.visuals.scopes().key(mode, k) {
-                    crate::scopes::Key::Ignored => {}
-                    crate::scopes::Key::Handled => return,
-                    crate::scopes::Key::Switched(next) => return self.show_scope(next),
-                    crate::scopes::Key::Quit => {
-                        self.scope_keys = false;
-                        return;
-                    }
-                },
-                None => self.scope_keys = false,
-            }
-        }
-
         if k.code == KeyCode::Char('q') && !ctrl && !alt {
             self.quit = true;
             return;
         }
-
-        if k.code == KeyCode::Menu || (k.code == KeyCode::F(10) && k.modifiers.contains(KeyModifiers::SHIFT)) {
-            self.open_context_menu_by_key();
+        if self.opens_menu(k) || self.tick_key(k) || self.divider_key(k) {
             return;
         }
-
-        if k.code == KeyCode::F(10) {
-            self.open_menu(0, menu_title_x(0));
-            return;
+        self.solo_key(k);
+        if !matches!(k.code, KeyCode::Tab | KeyCode::BackTab) {
+            if k.code == KeyCode::Enter && self.key_focus.is_some() {
+                return self.press_focused();
+            }
+            self.key_focus = None;
         }
-        if alt {
-            if let KeyCode::Char(c) = k.code {
-                if let Some(i) = MENUS.iter().position(|m| m.to_lowercase().starts_with(c.to_ascii_lowercase())) {
-                    self.open_menu(i, menu_title_x(i));
-                    return;
-                }
+        let handled = match self.view {
+            View::Playlists(_) => self.playlists_key(k),
+            View::Queue(_) => self.queue_key(k),
+            View::Library(_) => self.library_key(k),
+            View::Folders => false,
+        };
+        if !handled {
+            self.browser_key(k);
+        }
+    }
+
+    fn menu_key(&mut self, k: KeyEvent) {
+        let title = self.menu.as_ref().and_then(|m| m.title_index);
+        if let (KeyCode::Tab | KeyCode::BackTab, Some(title)) = (k.code, title) {
+            self.menu = None;
+            self.key_focus = Some(Target::Menu(title));
+            return self.focus_step(if k.code == KeyCode::Tab { 1 } else { -1 });
+        }
+        if let Some(id) = self.hovered_my_preset() {
+            match k.code {
+                KeyCode::Delete => return self.delete_hovered_preset(id),
+                KeyCode::F(2) => return self.eq_rename_preset(id),
+                KeyCode::Char('m') | KeyCode::Menu => return self.run(Action::EqMyPresetMenu(id)),
+                _ => {}
             }
         }
+        let Some(m) = self.menu.as_mut() else { return };
+        match k.code {
+            KeyCode::Esc => self.put_away_menu_bar(),
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => m.hover_next(1),
+            KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => m.hover_next(-1),
+            KeyCode::Left | KeyCode::Right => {
+                if let Some(title) = title {
+                    let n = MENUS.len();
+                    let next = if k.code == KeyCode::Left { (title + n - 1) % n } else { (title + 1) % n };
+                    self.open_menu(next, menu_title_x(next));
+                }
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                if let Some(action) = m.hover.and_then(|h| m.items[h].action.clone()) {
+                    self.run(action);
+                }
+            }
+            _ => {}
+        }
+    }
 
+    fn delete_hovered_preset(&mut self, id: u8) {
+        let at = self.menu.as_ref().and_then(|m| m.hover).unwrap_or(0);
+        self.eq_delete_preset(id);
+        self.eq_preset_menu();
+        if let Some(m) = self.menu.as_mut() {
+            m.hover = (at..m.items.len()).chain((0..at).rev()).find(|&i| m.items[i].action.is_some());
+        }
+    }
+
+    fn scope_key(&mut self, k: KeyEvent) -> bool {
+        let Some(mode) = self.scope_mode() else {
+            self.viz.takes_keys = false;
+            return false;
+        };
+        match self.viz.visuals.scopes().key(mode, k) {
+            scopes::Key::Ignored => return false,
+            scopes::Key::Handled => {}
+            scopes::Key::Switched(next) => self.show_scope(next),
+            scopes::Key::Quit => self.viz.takes_keys = false,
+        }
+        true
+    }
+
+    fn opens_menu(&mut self, k: KeyEvent) -> bool {
+        let shift = k.modifiers.contains(KeyModifiers::SHIFT);
+        let index = match k.code {
+            KeyCode::Menu => None,
+            KeyCode::F(10) if shift => None,
+            KeyCode::F(10) => Some(0),
+            KeyCode::Char(c) if k.modifiers.contains(KeyModifiers::ALT) => {
+                let Some(i) = MENUS.iter().position(|m| m.to_lowercase().starts_with(c.to_ascii_lowercase())) else { return false };
+                Some(i)
+            }
+            _ => return false,
+        };
+        match index {
+            Some(i) => self.open_menu(i, menu_title_x(i)),
+            None => self.open_context_menu_by_key(),
+        }
+        true
+    }
+
+    fn tick_key(&mut self, k: KeyEvent) -> bool {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = k.modifiers.contains(KeyModifiers::ALT);
         match k.code {
             KeyCode::Char('x') if !alt => {
                 if let Some(row) = self.active_row() {
                     self.set_tick(row, None);
                     self.step_active();
                 }
-                return;
+                true
             }
             KeyCode::Char('X') if !ctrl && !alt => {
                 if let Some(row) = self.active_row() {
                     self.extend_ticks(row);
                 }
-                return;
+                true
             }
-            KeyCode::Esc if self.clear_ticks() => return,
-            _ => {}
+            KeyCode::Esc => self.clear_ticks(),
+            _ => false,
         }
+    }
 
+    fn divider_key(&mut self, k: KeyEvent) -> bool {
+        if k.modifiers.contains(KeyModifiers::CONTROL) {
+            return false;
+        }
         let shift = k.modifiers.contains(KeyModifiers::SHIFT);
+        let alt = k.modifiers.contains(KeyModifiers::ALT);
         match k.code {
-            KeyCode::Left if shift && !ctrl && !alt => return self.nudge_divider(-1),
-            KeyCode::Right if shift && !ctrl && !alt => return self.nudge_divider(1),
-            KeyCode::Char('<') if !ctrl && !alt => return self.nudge_divider(-1),
-            KeyCode::Char('>') if !ctrl && !alt => return self.nudge_divider(1),
-            KeyCode::Up if alt && !ctrl => return self.nudge_visual(-1),
-            KeyCode::Down if alt && !ctrl => return self.nudge_visual(1),
-            KeyCode::Char('k' | 'K') if alt && !ctrl => return self.nudge_visual(-1),
-            KeyCode::Char('j' | 'J') if alt && !ctrl => return self.nudge_visual(1),
-            _ => {}
+            KeyCode::Left if shift && !alt => self.nudge_divider(-1),
+            KeyCode::Right if shift && !alt => self.nudge_divider(1),
+            KeyCode::Char('<') if !alt => self.nudge_divider(-1),
+            KeyCode::Char('>') if !alt => self.nudge_divider(1),
+            KeyCode::Up | KeyCode::Char('k' | 'K') if alt => self.nudge_visual(-1),
+            KeyCode::Down | KeyCode::Char('j' | 'J') if alt => self.nudge_visual(1),
+            _ => return false,
         }
+        true
+    }
 
-        let vertical = !ctrl
-            && matches!(
-                k.code,
-                KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End | KeyCode::Char('j' | 'k')
-            );
+    fn solo_key(&mut self, k: KeyEvent) {
         if self.in_view() {
-        } else if self.solo {
-            let goes_elsewhere = matches!(
-                k.code,
-                KeyCode::Left | KeyCode::Right | KeyCode::Backspace | KeyCode::Tab | KeyCode::BackTab | KeyCode::Char('h' | 'l')
-            ) && !ctrl
-                || (k.code == KeyCode::Enter && !self.selected_entry().is_some_and(|e| e.kind == Kind::Track));
-            if goes_elsewhere {
-                self.solo = false;
+            return;
+        }
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        if self.solo.on {
+            let sideways = matches!(k.code, KeyCode::Left | KeyCode::Right | KeyCode::Backspace | KeyCode::Tab | KeyCode::BackTab | KeyCode::Char('h' | 'l'));
+            let on_a_song = self.selected_entry().is_some_and(|e| e.kind == Kind::Track);
+            if (sideways && !ctrl) || (k.code == KeyCode::Enter && !on_a_song) {
+                self.solo.on = false;
             }
-        } else if vertical && self.listening_in_this_folder() {
-            self.solo = true;
-        }
-        if !matches!(k.code, KeyCode::Tab | KeyCode::BackTab) {
-            if k.code == KeyCode::Enter && self.key_focus.is_some() {
-                self.press_focused();
-                return;
-            }
-            self.key_focus = None;
-        }
-        if self.playlists.is_some() && self.playlists_key(k) {
             return;
         }
-        if self.queue_view.is_some() && self.queue_key(k) {
-            return;
+        let vertical =
+            matches!(k.code, KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End | KeyCode::Char('j' | 'k'));
+        if vertical && !ctrl && self.listening_in_this_folder() {
+            self.solo.on = true;
         }
-        if self.library.is_some() && self.library_key(k) {
-            return;
-        }
+    }
+
+    fn browser_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let shift = k.modifiers.contains(KeyModifiers::SHIFT);
+        let page = self.drawn.column_height as isize;
         match k.code {
             KeyCode::Tab => self.focus_step(1),
             KeyCode::BackTab => self.focus_step(-1),
@@ -204,16 +214,16 @@ impl App {
             KeyCode::Char('t') if ctrl => self.run(Action::Theme),
             KeyCode::Char('e') if ctrl => self.run(Action::Equalizer),
             KeyCode::F(1) => self.run(Action::Help),
-            KeyCode::Up if k.modifiers.contains(KeyModifiers::SHIFT) => self.move_song(-1),
-            KeyCode::Down if k.modifiers.contains(KeyModifiers::SHIFT) => self.move_song(1),
+            KeyCode::Up if shift => self.move_song(-1),
+            KeyCode::Down if shift => self.move_song(1),
             KeyCode::Char('K') if !ctrl => self.move_song(-1),
             KeyCode::Char('J') if !ctrl => self.move_song(1),
             KeyCode::Up | KeyCode::Char('k') => self.move_selection(-1),
             KeyCode::Down | KeyCode::Char('j') => self.move_selection(1),
-            KeyCode::PageUp => self.move_selection(-(self.column_height as isize)),
-            KeyCode::PageDown => self.move_selection(self.column_height as isize),
-            KeyCode::Home => self.select(self.focus, 0),
-            KeyCode::End => self.select(self.focus, usize::MAX),
+            KeyCode::PageUp => self.move_selection(-page),
+            KeyCode::PageDown => self.move_selection(page),
+            KeyCode::Home => self.select(self.folders.focus, 0),
+            KeyCode::End => self.select(self.folders.focus, usize::MAX),
             KeyCode::Right | KeyCode::Char('l') => self.enter_selected(),
             KeyCode::Left | KeyCode::Char('h') => self.go_up(),
             KeyCode::Backspace => self.history_go(true),
@@ -239,147 +249,154 @@ impl App {
         }
     }
 
-    pub(super) fn overlay_key(&mut self, k: KeyEvent) {
-        match self.overlay.as_mut() {
+    fn overlay_key(&mut self, k: KeyEvent) {
+        match self.overlay {
             Some(Overlay::About) if k.code == KeyCode::Enter => self.open_about_link(),
             Some(Overlay::Help | Overlay::About) => self.overlay = None,
-            Some(Overlay::Equalizer) if self.key_focus.is_some() => match k.code {
-                KeyCode::Esc | KeyCode::Char('q') => self.close_eq(),
-                KeyCode::Tab => self.eq_focus_step(1),
-                KeyCode::BackTab => self.eq_focus_step(-1),
-                KeyCode::Right | KeyCode::Char('l') => self.eq_button_step(1),
-                KeyCode::Left | KeyCode::Char('h') => self.eq_button_step(-1),
-                KeyCode::Up | KeyCode::Char('k') => self.key_focus = None,
-                KeyCode::Enter => self.eq_press_focused(),
-                KeyCode::Char(']') => self.eq_cycle_preset(1),
-                KeyCode::Char('[') => self.eq_cycle_preset(-1),
-                KeyCode::Char('s' | 'S') => self.eq_save_preset(),
-                KeyCode::Char(' ') => self.run(Action::PlayPause),
-                KeyCode::Char('n') => self.engine.next(),
-                KeyCode::Char('A') => self.run(Action::NextAlbum),
-                KeyCode::Char('p') => self.p_key(),
-                KeyCode::Char('b') => self.engine.previous(),
-                _ => {}
-            },
-            Some(Overlay::Equalizer) => match k.code {
-                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => self.close_eq(),
-                KeyCode::Tab => self.eq_focus_step(1),
-                KeyCode::BackTab => self.eq_focus_step(-1),
-                KeyCode::Left | KeyCode::Char('h') => self.eq_band = self.eq_band.saturating_sub(1),
-                KeyCode::Right | KeyCode::Char('l') => self.eq_band = (self.eq_band + 1).min(10),
-                KeyCode::Up | KeyCode::Char('k') => self.eq_nudge(self.eq_band, 0.5),
-                KeyCode::Down | KeyCode::Char('j') => self.eq_nudge(self.eq_band, -0.5),
-                KeyCode::PageUp => self.eq_nudge(self.eq_band, 3.0),
-                KeyCode::PageDown => self.eq_nudge(self.eq_band, -3.0),
-                KeyCode::Char('0') => self.eq_set(self.eq_band, 0.0),
-                KeyCode::Char('r') => self.eq_reset_song(),
-                KeyCode::Char(']') => self.eq_cycle_preset(1),
-                KeyCode::Char('[') => self.eq_cycle_preset(-1),
-                KeyCode::Char('s' | 'S') => self.eq_save_preset(),
-                KeyCode::Char('e') => self.eq_toggle(),
-                KeyCode::Char(' ') => self.run(Action::PlayPause),
-                KeyCode::Char('n') => self.engine.next(),
-                KeyCode::Char('A') => self.run(Action::NextAlbum),
-                KeyCode::Char('p') => self.p_key(),
-                KeyCode::Char('b') => self.engine.previous(),
-                _ => {}
-            },
-            Some(Overlay::Theme(p)) => match k.code {
-                KeyCode::Esc => self.theme_finish(false),
-                KeyCode::Enter => self.theme_finish(true),
-                KeyCode::Up => {
-                    let s = p.selected.saturating_sub(1);
-                    self.theme_select(s);
-                }
-                KeyCode::Down => {
-                    let s = p.selected + 1;
-                    self.theme_select(s);
-                }
-                KeyCode::PageUp => {
-                    let s = p.selected.saturating_sub(self.list_height);
-                    self.theme_select(s);
-                }
-                KeyCode::PageDown => {
-                    let s = p.selected + self.list_height;
-                    self.theme_select(s);
-                }
-                KeyCode::Backspace => {
-                    p.filter.pop();
-                    self.theme_filter();
-                }
-                KeyCode::Char(c) => {
-                    p.filter.push(c);
-                    self.theme_filter();
-                }
-                _ => {}
-            },
+            Some(Overlay::Equalizer) => self.eq_key(k),
+            Some(Overlay::Theme(_)) => self.theme_key(k),
             Some(Overlay::Search(_)) => self.search_key(k),
-            Some(Overlay::PlaylistName(name, what)) => match k.code {
-                KeyCode::Esc if what.is_eq() => self.overlay = Some(Overlay::Equalizer),
-                KeyCode::Esc => self.overlay = None,
-                KeyCode::Enter => self.submit_playlist_name(),
-                KeyCode::Backspace => {
-                    name.pop();
-                }
-                KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) && !c.is_control() => name.push(c),
-                _ => {}
-            },
-            Some(Overlay::Open(d)) => {
-                if d.editing_path {
-                    match k.code {
-                        KeyCode::Esc => d.editing_path = false,
-                        KeyCode::Tab => {
-                            if let Some(c) = fsx::complete_path(&d.path) {
-                                d.path = c;
-                            }
-                        }
-                        KeyCode::Backspace => {
-                            d.path.pop();
-                        }
-                        KeyCode::Enter => {
-                            let p = PathBuf::from(fsx::expand_tilde(d.path.trim()));
-                            d.editing_path = false;
-                            if p.is_dir() {
-                                self.open_dialog_go(p);
-                            } else {
-                                self.say("no such folder");
-                            }
-                        }
-                        KeyCode::Char(c) => d.path.push(c),
-                        _ => {}
-                    }
-                    return;
-                }
-                match k.code {
-                    KeyCode::Esc => self.overlay = None,
-                    KeyCode::Up => {
-                        let s = d.selected.saturating_sub(1);
-                        self.open_dialog_select(s);
-                    }
-                    KeyCode::Down => {
-                        let s = d.selected + 1;
-                        self.open_dialog_select(s);
-                    }
-                    KeyCode::Right => self.open_dialog_enter(),
-                    KeyCode::Left | KeyCode::Backspace => {
-                        if let Some(p) = d.dir.parent().map(|p| p.to_path_buf()) {
-                            self.open_dialog_go(p);
-                        }
-                    }
-                    KeyCode::Enter if d.mode == OpenMode::ImportPlaylists => self.import_dialog_enter(),
-                    KeyCode::Char(' ') if d.mode == OpenMode::ImportPlaylists => self.import_toggle(None),
-                    KeyCode::Enter => self.open_dialog_button(OpenButton::Open),
-                    KeyCode::Tab | KeyCode::Char('/' | '~') => {
-                        d.editing_path = true;
-                        if let KeyCode::Char(c) = k.code {
-                            d.path = c.to_string();
-                        }
-                    }
-                    _ => {}
-                }
-            }
+            Some(Overlay::PlaylistName(..)) => self.name_key(k),
+            Some(Overlay::Open(_)) => self.open_dialog_key(k),
             None => {}
         }
     }
 
+    fn eq_key(&mut self, k: KeyEvent) {
+        let on_button = self.key_focus.is_some();
+        match k.code {
+            KeyCode::Tab => self.eq_focus_step(1),
+            KeyCode::BackTab => self.eq_focus_step(-1),
+            KeyCode::Char(']') => self.eq_cycle_preset(1),
+            KeyCode::Char('[') => self.eq_cycle_preset(-1),
+            KeyCode::Char('s' | 'S') => self.eq_save_preset(),
+            KeyCode::Char(' ') => self.run(Action::PlayPause),
+            KeyCode::Char('n') => self.engine.next(),
+            KeyCode::Char('A') => self.run(Action::NextAlbum),
+            KeyCode::Char('p') => self.p_key(),
+            KeyCode::Char('b') => self.engine.previous(),
+            KeyCode::Esc | KeyCode::Char('q') => self.close_eq(),
+            KeyCode::Enter if on_button => self.eq_press_focused(),
+            KeyCode::Enter => self.close_eq(),
+            KeyCode::Left | KeyCode::Char('h') if on_button => self.eq_button_step(-1),
+            KeyCode::Right | KeyCode::Char('l') if on_button => self.eq_button_step(1),
+            KeyCode::Up | KeyCode::Char('k') if on_button => self.key_focus = None,
+            _ if on_button => {}
+            KeyCode::Left | KeyCode::Char('h') => self.eq_band = self.eq_band.saturating_sub(1),
+            KeyCode::Right | KeyCode::Char('l') => self.eq_band = (self.eq_band + 1).min(10),
+            KeyCode::Up | KeyCode::Char('k') => self.eq_nudge(self.eq_band, 0.5),
+            KeyCode::Down | KeyCode::Char('j') => self.eq_nudge(self.eq_band, -0.5),
+            KeyCode::PageUp => self.eq_nudge(self.eq_band, 3.0),
+            KeyCode::PageDown => self.eq_nudge(self.eq_band, -3.0),
+            KeyCode::Char('0') => self.eq_set(self.eq_band, 0.0),
+            KeyCode::Char('r') => self.eq_reset_song(),
+            KeyCode::Char('e') => self.eq_toggle(),
+            _ => {}
+        }
+    }
+
+    fn theme_key(&mut self, k: KeyEvent) {
+        let Some(Overlay::Theme(p)) = self.overlay.as_mut() else { return };
+        let (row, page) = (p.selected, self.drawn.list_height);
+        match k.code {
+            KeyCode::Esc => self.theme_finish(false),
+            KeyCode::Enter => self.theme_finish(true),
+            KeyCode::Up => self.theme_select(row.saturating_sub(1)),
+            KeyCode::Down => self.theme_select(row + 1),
+            KeyCode::PageUp => self.theme_select(row.saturating_sub(page)),
+            KeyCode::PageDown => self.theme_select(row + page),
+            KeyCode::Backspace => {
+                p.filter.pop();
+                self.theme_filter();
+            }
+            KeyCode::Char(c) => {
+                p.filter.push(c);
+                self.theme_filter();
+            }
+            _ => {}
+        }
+    }
+
+    fn name_key(&mut self, k: KeyEvent) {
+        let Some(Overlay::PlaylistName(name, what)) = self.overlay.as_mut() else { return };
+        match k.code {
+            KeyCode::Esc if what.is_eq() => self.overlay = Some(Overlay::Equalizer),
+            KeyCode::Esc => self.overlay = None,
+            KeyCode::Enter => self.submit_playlist_name(),
+            KeyCode::Backspace => {
+                name.pop();
+            }
+            KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) && !c.is_control() => name.push(c),
+            _ => {}
+        }
+    }
+
+    fn open_dialog_key(&mut self, k: KeyEvent) {
+        let Some(Overlay::Open(d)) = self.overlay.as_mut() else { return };
+        if d.editing_path {
+            return self.path_key(k);
+        }
+        let (row, importing) = (d.selected, d.mode == OpenMode::ImportPlaylists);
+        match k.code {
+            KeyCode::Esc => self.overlay = None,
+            KeyCode::Up => self.open_dialog_select(row.saturating_sub(1)),
+            KeyCode::Down => self.open_dialog_select(row + 1),
+            KeyCode::Right => self.open_dialog_enter(),
+            KeyCode::Left | KeyCode::Backspace => {
+                if let Some(parent) = d.dir.parent().map(Path::to_path_buf) {
+                    self.open_dialog_go(&parent);
+                }
+            }
+            KeyCode::Enter if importing => self.import_dialog_enter(),
+            KeyCode::Char(' ') if importing => self.import_toggle(None),
+            KeyCode::Enter => self.open_dialog_button(OpenButton::Open),
+            KeyCode::Tab | KeyCode::Char('/' | '~') => {
+                d.editing_path = true;
+                if let KeyCode::Char(c) = k.code {
+                    d.path = c.to_string();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn path_key(&mut self, k: KeyEvent) {
+        let Some(Overlay::Open(d)) = self.overlay.as_mut() else { return };
+        match k.code {
+            KeyCode::Esc => d.editing_path = false,
+            KeyCode::Tab => {
+                if let Some(path) = fsx::complete_path(&d.path) {
+                    d.path = path;
+                }
+            }
+            KeyCode::Backspace => {
+                d.path.pop();
+            }
+            KeyCode::Enter => {
+                let dir = PathBuf::from(fsx::expand_tilde(d.path.trim()));
+                d.editing_path = false;
+                if dir.is_dir() {
+                    self.open_dialog_go(&dir);
+                } else {
+                    self.say("no such folder");
+                }
+            }
+            KeyCode::Char(c) => d.path.push(c),
+            _ => {}
+        }
+    }
+}
+
+fn arrows_for_emacs_keys(k: KeyEvent) -> KeyEvent {
+    if !k.modifiers.contains(KeyModifiers::CONTROL) {
+        return k;
+    }
+    let arrow = match k.code {
+        KeyCode::Char('p') => KeyCode::Up,
+        KeyCode::Char('n') => KeyCode::Down,
+        KeyCode::Char('b') => KeyCode::Left,
+        KeyCode::Char('f') => KeyCode::Right,
+        _ => return k,
+    };
+    KeyEvent::new(arrow, KeyModifiers::NONE)
 }

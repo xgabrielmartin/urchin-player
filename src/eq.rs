@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -126,11 +126,7 @@ impl std::fmt::Display for NameError {
 }
 
 pub fn preset_name(i: usize) -> &'static str {
-    if i < VLC_PRESETS.len() {
-        VLC_PRESETS[i].0
-    } else {
-        RAP_PRESETS.get(i - VLC_PRESETS.len()).map_or("Custom", |p| p.0)
-    }
+    if i < VLC_PRESETS.len() { VLC_PRESETS[i].0 } else { RAP_PRESETS.get(i - VLC_PRESETS.len()).map_or("Custom", |p| p.0) }
 }
 
 pub fn preset_order() -> Vec<usize> {
@@ -227,7 +223,7 @@ enum FolderEntry {
 
 pub const FOLDER_PRINTS: usize = 3;
 
-fn gone(old: &str) -> bool {
+pub fn gone(old: &str) -> bool {
     let old = Path::new(old);
     if old.exists() {
         return false;
@@ -240,15 +236,15 @@ fn gone(old: &str) -> bool {
     std::fs::read_dir(above).is_ok_and(|mut d| d.next().is_some())
 }
 
-fn store_path() -> std::path::PathBuf {
+fn store_path() -> PathBuf {
     crate::settings::config_dir().join("equalizer.json")
 }
 
-fn folders_path() -> std::path::PathBuf {
+fn folders_path() -> PathBuf {
     crate::settings::config_dir().join("equalizer_folders.json")
 }
 
-fn presets_path() -> std::path::PathBuf {
+fn presets_path() -> PathBuf {
     crate::settings::config_dir().join("equalizer_presets.json")
 }
 
@@ -303,10 +299,8 @@ impl Store {
 
     pub fn stale_prints(&self) -> (Vec<PathBuf>, Vec<PathBuf>) {
         let here = |k: &&String| Path::new(k.as_str()).exists();
-        let mut songs: Vec<PathBuf> =
-            self.old_prints.keys().filter(|k| self.map.contains_key(*k)).filter(here).map(PathBuf::from).collect();
-        let mut folders: Vec<PathBuf> =
-            self.old_folder_prints.keys().filter(|k| self.folders.contains_key(*k)).filter(here).map(PathBuf::from).collect();
+        let mut songs: Vec<PathBuf> = self.old_prints.keys().filter(|k| self.map.contains_key(*k)).filter(here).map(PathBuf::from).collect();
+        let mut folders: Vec<PathBuf> = self.old_folder_prints.keys().filter(|k| self.folders.contains_key(*k)).filter(here).map(PathBuf::from).collect();
         songs.sort();
         folders.sort();
         (songs, folders)
@@ -329,8 +323,8 @@ impl Store {
         }
     }
 
-    pub fn has_lost_songs(&self) -> bool {
-        self.prints.keys().any(|k| self.map.contains_key(k) && gone(k))
+    pub fn printed_songs(&self) -> Vec<String> {
+        self.prints.keys().filter(|k| self.map.contains_key(*k)).cloned().collect()
     }
 
     pub fn relink_song(&mut self, song: &Path, print: &str) -> bool {
@@ -338,15 +332,8 @@ impl Store {
         if self.map.contains_key(&k) {
             return false;
         }
-        let mut lost: Vec<&String> = self
-            .prints
-            .iter()
-            .filter(|(old, p)| p.as_str() == print && self.map.contains_key(*old) && gone(old))
-            .map(|(old, _)| old)
-            .collect();
-        lost.sort();
-        let Some(old) = lost.first().map(|o| (*o).clone()) else { return false };
-        let curve = self.map.remove(&old).unwrap();
+        let lost = self.prints.iter().filter(|(old, p)| p.as_str() == print && self.map.contains_key(*old) && gone(old)).map(|(old, _)| old);
+        let Some((old, curve)) = lost.min().cloned().and_then(|old| self.map.remove_entry(&old)) else { return false };
         self.prints.remove(&old);
         self.old_prints.remove(&old);
         self.map.insert(k.clone(), curve);
@@ -369,8 +356,8 @@ impl Store {
         }
     }
 
-    pub fn has_lost_folders(&self) -> bool {
-        self.folder_prints.keys().any(|k| self.folders.contains_key(k) && gone(k))
+    pub fn printed_folders(&self) -> Vec<String> {
+        self.folder_prints.keys().filter(|k| self.folders.contains_key(*k)).cloned().collect()
     }
 
     pub fn relink_folder(&mut self, dir: &Path, prints: &[String]) -> Option<u8> {
@@ -400,11 +387,7 @@ impl Store {
     }
 
     pub fn preset_curve(&self, id: u8) -> Option<Curve> {
-        if (id as usize) < PRESET_COUNT {
-            Some(preset_curve(id as usize))
-        } else {
-            self.mine.iter().find(|p| p.id == id).map(MyPreset::curve)
-        }
+        if (id as usize) < PRESET_COUNT { Some(preset_curve(id as usize)) } else { self.mine.iter().find(|p| p.id == id).map(MyPreset::curve) }
     }
 
     pub fn preset_name(&self, id: u8) -> String {
@@ -444,30 +427,16 @@ impl Store {
         self.mine.iter().find(|p| p.name.to_lowercase() == name).map(|p| p.id)
     }
 
-    fn check_name(&self, name: &str) -> Result<String, NameError> {
-        let name = name.trim();
-        if name.is_empty() {
-            return Err(NameError::Empty);
-        }
-        if name.chars().count() > NAME_MAX {
-            return Err(NameError::TooLong);
-        }
-        if let Some(i) = (0..PRESET_COUNT).find(|&i| preset_name(i).eq_ignore_ascii_case(name)) {
-            return Err(NameError::BuiltIn(preset_name(i).to_string()));
-        }
-        Ok(name.to_string())
-    }
-
     pub fn save_mine(&mut self, name: &str, curve: &Curve) -> Result<Saved, NameError> {
-        let name = self.check_name(name)?;
-        if let Some(id) = self.find_mine(&name) {
-            let old = self.preset_curve(id).unwrap();
-            let new = Curve { pre: curve.pre, gains: curve.gains, based_on: Some(id) };
+        let name = valid_name(name)?;
+        let known = self.find_mine(&name);
+        if let Some(p) = self.mine.iter_mut().find(|p| Some(p.id) == known) {
+            let (id, old) = (p.id, p.curve());
+            (p.name, p.pre, p.gains) = (name, curve.pre, curve.gains);
+            let new = p.curve();
             for c in self.map.values_mut().filter(|c| c.based_on == Some(id) && same_values(c, &old)) {
                 *c = new;
             }
-            let p = self.mine.iter_mut().find(|p| p.id == id).unwrap();
-            (p.name, p.pre, p.gains) = (name, curve.pre, curve.gains);
             self.dirty = true;
             return Ok(Saved::Updated(id));
         }
@@ -478,7 +447,7 @@ impl Store {
     }
 
     pub fn rename_mine(&mut self, id: u8, name: &str) -> Result<(), NameError> {
-        let name = self.check_name(name)?;
+        let name = valid_name(name)?;
         if let Some(other) = self.find_mine(&name).filter(|&o| o != id) {
             return Err(NameError::Taken(self.preset_name(other)));
         }
@@ -531,7 +500,9 @@ impl Store {
     }
 
     pub fn set_folder_preset(&mut self, dir: &Path, preset: Option<u8>) {
-        if let Some(id) = preset.filter(|&id| self.preset_curve(id).is_some_and(|c| !c.is_flat())) { self.folders.insert(key(dir).into_owned(), id) } else {
+        if let Some(id) = preset.filter(|&id| self.preset_curve(id).is_some_and(|c| !c.is_flat())) {
+            self.folders.insert(key(dir).into_owned(), id)
+        } else {
             self.folder_prints.remove(&*key(dir));
             self.old_folder_prints.remove(&*key(dir));
             self.folders.remove(&*key(dir))
@@ -554,36 +525,49 @@ impl Store {
         if !self.dirty {
             return;
         }
-        fn write(path: std::path::PathBuf, json: serde_json::Result<String>) -> bool {
-            let Ok(json) = json else { return false };
-            crate::fsx::save_if_different(&path, json.as_bytes()).is_ok()
-        }
-        let songs: std::collections::BTreeMap<&String, SongEntry> =
-            self.map
-                .iter()
-                .map(|(k, c)| {
-                    let print = self.prints.get(k).cloned();
-                    let print_version = print.as_ref().map(|_| self.old_prints.get(k).copied().unwrap_or(crate::fingerprint::VERSION));
-                    (k, SongEntry { curve: *c, print, print_version })
-                })
-                .collect();
-        let folders: std::collections::BTreeMap<&String, FolderEntry> = self
+        let songs: BTreeMap<&String, SongEntry> = self
+            .map
+            .iter()
+            .map(|(k, c)| {
+                let print = self.prints.get(k).cloned();
+                let print_version = print.as_ref().map(|_| self.old_prints.get(k).copied().unwrap_or(crate::fingerprint::VERSION));
+                (k, SongEntry { curve: *c, print, print_version })
+            })
+            .collect();
+        let folders: BTreeMap<&String, FolderEntry> = self
             .folders
             .iter()
             .map(|(k, &preset)| {
                 let prints = self.folder_prints.get(k).cloned().unwrap_or_default();
-                let prints_version = (!prints.is_empty())
-                    .then(|| self.old_folder_prints.get(k).copied().unwrap_or(crate::fingerprint::VERSION));
+                let prints_version = (!prints.is_empty()).then(|| self.old_folder_prints.get(k).copied().unwrap_or(crate::fingerprint::VERSION));
                 (k, FolderEntry::Full { preset, prints, prints_version })
             })
             .collect();
-        let songs = write(store_path(), serde_json::to_string(&songs));
-        let folders = write(folders_path(), serde_json::to_string(&folders));
-        let presets = (self.mine.is_empty() && !presets_path().exists()) || write(presets_path(), serde_json::to_string_pretty(&self.mine));
+        let songs = write(&store_path(), serde_json::to_string(&songs));
+        let folders = write(&folders_path(), serde_json::to_string(&folders));
+        let presets = (self.mine.is_empty() && !presets_path().exists()) || write(&presets_path(), serde_json::to_string_pretty(&self.mine));
         if songs && folders && presets {
             self.dirty = false;
         }
     }
+}
+
+fn valid_name(name: &str) -> Result<String, NameError> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(NameError::Empty);
+    }
+    if name.chars().count() > NAME_MAX {
+        return Err(NameError::TooLong);
+    }
+    if let Some(i) = (0..PRESET_COUNT).find(|&i| preset_name(i).eq_ignore_ascii_case(name)) {
+        return Err(NameError::BuiltIn(preset_name(i).to_string()));
+    }
+    Ok(name.to_string())
+}
+
+fn write(path: &Path, json: serde_json::Result<String>) -> bool {
+    json.is_ok_and(|json| crate::fsx::save_if_different(path, json.as_bytes()).is_ok())
 }
 
 fn key(song: &Path) -> Cow<'_, str> {
@@ -607,13 +591,7 @@ impl Coef {
         let alpha = w0.sin() / (2.0 * q);
         let cos = w0.cos();
         let a0 = 1.0 + alpha / a;
-        Coef {
-            b0: (1.0 + alpha * a) / a0,
-            b1: (-2.0 * cos) / a0,
-            b2: (1.0 - alpha * a) / a0,
-            a1: (-2.0 * cos) / a0,
-            a2: (1.0 - alpha / a) / a0,
-        }
+        Coef { b0: (1.0 + alpha * a) / a0, b1: (-2.0 * cos) / a0, b2: (1.0 - alpha * a) / a0, a1: (-2.0 * cos) / a0, a2: (1.0 - alpha / a) / a0 }
     }
 
     fn response_db(&self, w: f32) -> f32 {
@@ -631,6 +609,8 @@ impl Coef {
         y
     }
 }
+
+const NEVER_ZERO: f32 = 1e-20;
 
 #[derive(Clone, Copy)]
 pub struct Filter {
@@ -659,7 +639,7 @@ impl Filter {
         f
     }
 
-    fn peak_db(&self, rate: f32) -> f32 {
+    pub fn peak_db(&self, rate: f32) -> f32 {
         let mut peak = 0.0f32;
         let top = 20_000f32.min(rate * 0.49);
         let grid = (0..240).map(|k| 20.0 * (top / 20.0).powf(k as f32 / 239.0));
@@ -679,29 +659,17 @@ impl Filter {
 }
 
 pub struct Processor {
-    #[cfg_attr(not(test), allow(dead_code))]
-    rate: f32,
     filter: Filter,
     z: [[[f32; 2]; 2]; 10],
 }
 
 impl Processor {
-    pub fn new(rate: u32) -> Processor {
-        Processor { rate: rate as f32, filter: Filter::flat(), z: [[[0.0; 2]; 2]; 10] }
+    pub fn new(filter: Filter) -> Processor {
+        Processor { filter, z: [[[0.0; 2]; 2]; 10] }
     }
 
     pub fn set_filter(&mut self, f: &Filter) {
         self.filter = *f;
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn set_curve(&mut self, c: &Curve) {
-        self.filter = Filter::compile(c, self.rate as u32);
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn peak_db(&self) -> f32 {
-        self.filter.peak_db(self.rate)
     }
 
     #[inline]
@@ -710,7 +678,7 @@ impl Processor {
         if f.bypass {
             return (l, r);
         }
-        let (mut l, mut r) = (l * f.gain, r * f.gain);
+        let (mut l, mut r) = (l * f.gain + NEVER_ZERO, r * f.gain + NEVER_ZERO);
         for i in 0..10 {
             if f.active[i] {
                 l = f.bands[i].run(l, &mut self.z[i][0]);

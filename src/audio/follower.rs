@@ -30,14 +30,14 @@ impl<K: Clone + Eq + Hash> Follower<K> {
             self.pending = None;
             return None;
         }
-        if let Some((k, since, hold)) = &self.pending {
-            if k == default {
-                if now.duration_since(*since) < *hold {
-                    return None;
-                }
-                self.pending = None;
-                return Some(default.clone());
+        if let Some((k, since, hold)) = &self.pending
+            && k == default
+        {
+            if now.duration_since(*since) < *hold {
+                return None;
             }
+            self.pending = None;
+            return Some(default.clone());
         }
         let new = matches!(self.first_seen.get(default), Some(Some(t)) if now.duration_since(*t) <= NEW_DEVICE);
         self.pending = Some((default.clone(), now, if new { CONFIRM } else { SETTLE }));

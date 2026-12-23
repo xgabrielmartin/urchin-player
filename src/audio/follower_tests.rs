@@ -1,4 +1,4 @@
-use super::{Follower, CONFIRM, NEW_DEVICE, SETTLE};
+use super::{CONFIRM, Follower, NEW_DEVICE, SETTLE};
 use std::time::{Duration, Instant};
 
 const SPEAKERS: u32 = 1;

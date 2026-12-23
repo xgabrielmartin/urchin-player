@@ -4,11 +4,10 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Color;
 
-use crate::bokeh::{
-    fade_curve, sticky, Bands, AT_REST, CLASSES, FADE_IN, FADE_OUT, MIN_STEP, PULSE_ATTACK, PULSE_FALL, SILENCE_HOLD, SONG_SHARE, STALE,
-};
+use crate::bands::{Bands, CLASSES};
+use crate::picture::{AT_REST, Canvas, Fade, Picture, Step, sticky};
 use crate::spectrum::Tap;
-use crate::theme::{rgb_color, rgb_mix, LinesColors};
+use crate::theme::{LinesColors, THEMES, rgb_color, rgb_mix};
 
 const SPACING: usize = 1;
 
@@ -85,6 +84,7 @@ impl Look {
     }
 }
 
+#[derive(Default)]
 pub struct Lines {
     bands: Bands,
     columns: usize,
@@ -92,116 +92,58 @@ pub struct Lines {
     pulse: [f32; CLASSES],
     shown: Vec<u8>,
     rows_shown: usize,
-    last: Option<Instant>,
-    last_written: usize,
-    quiet_since: Option<Instant>,
-    presence: f32,
-    quiet_for: f32,
-    silent: bool,
+    fade: Fade,
     look: Option<(usize, Look)>,
 }
 
-impl Default for Lines {
-    fn default() -> Self {
-        Lines::new()
-    }
-}
-
 impl Lines {
-    pub fn new() -> Lines {
-        Lines {
-            bands: Bands::new(),
-            columns: 0,
-            rows: 0,
-            pulse: [0.0; CLASSES],
-            shown: Vec::new(),
-            rows_shown: 0,
-            last: None,
-            last_written: 0,
-            quiet_since: None,
-            presence: 0.0,
-            quiet_for: SILENCE_HOLD,
-            silent: true,
-            look: None,
-        }
-    }
-
-    pub fn use_theme(&mut self, key: usize, colors: impl FnOnce() -> LinesColors) {
+    fn use_colors(&mut self, key: usize, colors: impl FnOnce() -> LinesColors) {
         if self.look.as_ref().map(|l| l.0) != Some(key) {
             self.look = Some((key, Look::new(colors())));
         }
     }
 
-    pub fn is_active(&self) -> bool {
-        let fading = if self.silent { self.presence > 0.0 } else { self.presence < 1.0 };
-        fading || self.pulse.iter().any(|&p| p > AT_REST)
+    #[cfg(test)]
+    pub fn pulses(&self) -> [f32; CLASSES] {
+        self.pulse
     }
 
-    pub fn hold(&mut self, now: Instant) {
-        self.last = Some(now);
-        self.quiet_since = None;
+    #[cfg(test)]
+    pub fn presence(&self) -> f32 {
+        self.fade.presence()
+    }
+}
+
+impl Picture for Lines {
+    fn use_theme(&mut self, theme: usize) {
+        self.use_colors(theme, || THEMES[theme].lines_colors());
     }
 
-    pub fn update(&mut self, tap: &Tap, columns: usize, rows: u16, now: Instant) {
+    fn is_active(&self) -> bool {
+        self.fade.is_moving() || self.pulse.iter().any(|&p| p > AT_REST)
+    }
+
+    fn hold(&mut self, now: Instant) {
+        self.fade.hold(now);
+    }
+
+    fn update(&mut self, tap: &Tap, columns: usize, rows: u16, _seed: u64, now: Instant) {
         (self.columns, self.rows) = (columns.max(1), rows.max(1));
-        let dt = self.last.map(|t| now.saturating_duration_since(t).as_secs_f32());
-        if dt.is_some_and(|dt| dt < MIN_STEP) {
-            return;
-        }
-        let dt = dt.unwrap_or(0.0).min(0.25);
-        self.last = Some(now);
-
-        let written = tap.written();
-        if written != self.last_written {
-            self.last_written = written;
-            self.quiet_since = None;
-        } else if self.quiet_since.is_none() {
-            self.quiet_since = Some(now);
-        }
-        let stale = written == 0 || self.quiet_since.is_some_and(|t| now.saturating_duration_since(t) >= STALE);
-
+        let Some(Step { dt, stale }) = self.fade.step(tap, now) else { return };
         let quiet = self.bands.update(tap, dt, stale);
-        self.quiet_for = if quiet { (self.quiet_for + dt).min(10.0) } else { 0.0 };
-        self.silent = self.quiet_for >= SILENCE_HOLD;
-        if self.silent {
-            self.presence = (self.presence - dt / FADE_OUT).max(0.0);
-        } else {
-            self.presence = (self.presence + dt / FADE_IN).min(1.0);
-        }
-        let up = 1.0 - (-dt / PULSE_ATTACK).exp();
-        for c in 0..CLASSES {
-            let want = ((1.0 - SONG_SHARE) * self.bands.target[c] + SONG_SHARE * self.bands.loudness).clamp(0.0, 1.0);
-            let p = self.pulse[c];
-            self.pulse[c] = if want > p { p + (want - p) * up } else { want.max(p - PULSE_FALL * dt) };
-        }
+        self.fade.hear(quiet, dt);
+        self.bands.push(&mut self.pulse, dt);
     }
 
-    pub fn paint(&mut self, buf: &mut Buffer, area: Rect) {
-        let area = area.intersection(buf.area);
+    fn paint(&mut self, buf: &mut Buffer, area: Rect) {
         let Some((_, look)) = &self.look else { return };
-        if area.is_empty() || area.width as usize != self.columns || area.height != self.rows {
-            return;
-        }
-        let (cols, rows) = (self.columns, area.height as usize);
-        let width = buf.area.width as usize;
-        let mut put = |x: usize, y: usize, glyph: char, fg: Color, bg: Color| {
-            let cell = &mut buf.content[(y - buf.area.y as usize) * width + (x - buf.area.x as usize)];
-            cell.reset();
-            if glyph != ' ' {
-                cell.set_char(glyph);
-            }
-            cell.fg = fg;
-            cell.bg = bg;
-        };
+        let Some(mut canvas) = Canvas::new(buf, area, self.columns, self.rows) else { return };
+        let (cols, rows) = (self.columns, self.rows as usize);
 
-        let shows = fade_curve(self.presence);
+        let shows = self.fade.shows();
         if shows <= 0.0 {
             self.shown.clear();
-            for y in 0..rows {
-                for c in 0..cols {
-                    put(area.x as usize + c, area.y as usize + y, ' ', look.fill, look.fill);
-                }
-            }
+            canvas.fill(look.fill);
             return;
         }
 
@@ -225,7 +167,6 @@ impl Lines {
         for x in 0..cols {
             let line = plan.line_at(x);
             for y in 0..rows {
-                let (ox, oy) = (area.x as usize + x, area.y as usize + y);
                 match line {
                     Some(j) => {
                         let from_bottom = rows - 1 - y;
@@ -234,29 +175,19 @@ impl Lines {
                             h if from_bottom + 1 == h => (TIP, 1.0, 1.0),
                             _ => (LINE, 1.0, 0.0),
                         };
-                        put(ox, oy, glyph, rgb_color(look.cell(plan.out(j), lit, top, shows)), look.fill);
+                        canvas.put(x, y, glyph, rgb_color(look.cell(plan.out(j), lit, top, shows)), look.fill);
                     }
-                    None => put(ox, oy, ' ', look.fill, look.fill),
+                    None => canvas.put(x, y, ' ', look.fill, look.fill),
                 }
             }
         }
-    }
-
-    #[cfg(test)]
-    pub fn pulses(&self) -> [f32; CLASSES] {
-        self.pulse
-    }
-
-    #[cfg(test)]
-    pub fn presence(&self) -> f32 {
-        self.presence
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::theme::{index_of, THEMES};
+    use crate::theme::{THEMES, index_of};
     use std::f32::consts::TAU;
     use std::time::Duration;
 
@@ -274,7 +205,7 @@ mod tests {
             }
             drop(w);
             *clock += Duration::from_millis(33);
-            s.update(tap, columns, rows, *clock);
+            s.update(tap, columns, rows, 0, *clock);
         }
     }
 
@@ -292,7 +223,7 @@ mod tests {
     }
 
     fn painted(s: &mut Lines, theme: usize, (columns, rows): (usize, u16)) -> Buffer {
-        s.use_theme(theme, || THEMES[theme].lines_colors());
+        s.use_colors(theme, || THEMES[theme].lines_colors());
         let area = Rect::new(0, 0, columns as u16, rows);
         let mut buf = Buffer::empty(area);
         s.paint(&mut buf, area);
@@ -300,7 +231,7 @@ mod tests {
     }
 
     fn playing(size: (usize, u16)) -> (Lines, Tap) {
-        let (tap, mut s) = (Tap::new(), Lines::new());
+        let (tap, mut s) = (Tap::new(), Lines::default());
         let mut clock = Instant::now();
         run(&mut s, &tap, size, 0.0, 1.5, music, &mut clock);
         (s, tap)
@@ -313,8 +244,8 @@ mod tests {
 
     #[test]
     fn nothing_played_is_one_flat_color() {
-        let (tap, mut s) = (Tap::new(), Lines::new());
-        s.update(&tap, 85, 12, Instant::now());
+        let (tap, mut s) = (Tap::new(), Lines::default());
+        s.update(&tap, 85, 12, 0, Instant::now());
         let buf = painted(&mut s, dracula(), (85, 12));
         let fill = rgb_color(THEMES[dracula()].lines_colors().fill);
         assert!(buf.content.iter().all(|c| c.bg == fill && c.fg == fill && c.symbol() == " "));
@@ -348,7 +279,10 @@ mod tests {
                 let col: Vec<String> = (0..rows).map(|y| symbol(&buf, x, y)).collect();
                 let lit = col.iter().filter(|g| *g != " ").count();
                 assert!(lit == 0 || lit == rows as usize, "{cols}x{rows}: column {x} is only partly a line");
-                assert!(col.iter().filter(|g| *g != "│").count() <= 1 && col.iter().all(|g| g == "│" || g == "╷"), "{cols}x{rows}: column {x} has more than one tip");
+                assert!(
+                    col.iter().filter(|g| *g != "│").count() <= 1 && col.iter().all(|g| g == "│" || g == "╷"),
+                    "{cols}x{rows}: column {x} has more than one tip"
+                );
                 if lit > 0 {
                     at.push(x as usize);
                 }
@@ -409,7 +343,7 @@ mod tests {
         let dim = col[col.len() - 1];
         assert!(col[top_i + 1..].iter().all(|&v| (v - dim).abs() < 0.01), "{col:?}");
         assert!(col[0] > 1.5 * dim && col[top_i] > col[0], "{col:?}");
-        let (tap, mut b) = (Tap::new(), Lines::new());
+        let (tap, mut b) = (Tap::new(), Lines::default());
         let mut clock = Instant::now();
         run(&mut b, &tap, (85, 12), 0.0, 1.5, |t| 0.5 * (TAU * 60.0 * t).sin(), &mut clock);
         let buf = painted(&mut b, theme, (85, 12));
@@ -423,7 +357,7 @@ mod tests {
 
     #[test]
     fn each_range_moves_the_lines_that_sit_at_it() {
-        let (tap, mut s) = (Tap::new(), Lines::new());
+        let (tap, mut s) = (Tap::new(), Lines::default());
         let mut clock = Instant::now();
         let rate = rate_of(&tap);
         let bass = move |t: f32| 0.5 * (TAU * 60.0 * t).sin();
@@ -463,10 +397,10 @@ mod tests {
 
     #[test]
     fn the_theme_is_only_read_when_it_changes() {
-        let mut s = Lines::new();
+        let mut s = Lines::default();
         let mut asked = 0;
         for t in [0usize, 0, 0, 1, 1, 0] {
-            s.use_theme(t, || {
+            s.use_colors(t, || {
                 asked += 1;
                 THEMES[t].lines_colors()
             });
@@ -476,11 +410,11 @@ mod tests {
 
     #[test]
     fn a_redraw_that_comes_too_soon_changes_nothing() {
-        let (tap, mut s) = (Tap::new(), Lines::new());
+        let (tap, mut s) = (Tap::new(), Lines::default());
         let mut clock = Instant::now();
         run(&mut s, &tap, (85, 12), 0.0, 1.0, music, &mut clock);
         let before = s.pulses();
-        s.update(&tap, 85, 12, clock + Duration::from_millis(5));
+        s.update(&tap, 85, 12, 0, clock + Duration::from_millis(5));
         assert_eq!(before, s.pulses());
     }
 

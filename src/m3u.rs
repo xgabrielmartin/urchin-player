@@ -2,10 +2,21 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
-#[derive(Clone, Debug, PartialEq)]
+const CHECKERS: usize = 16;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
     Path(PathBuf),
     Url(String),
+}
+
+impl Target {
+    pub fn path(&self) -> Option<&Path> {
+        match self {
+            Target::Path(p) => Some(p),
+            Target::Url(_) => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -39,7 +50,7 @@ impl Playlist {
     }
 }
 
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct Tracks {
     pub paths: Vec<PathBuf>,
     pub skipped: usize,
@@ -77,72 +88,37 @@ impl Playlist {
         Playlist { items }
     }
 
-    pub fn tracks(&self, is_audio: impl Fn(&Path) -> bool) -> Tracks {
-        let mut out = Tracks::default();
-        for item in &self.items {
-            match &item.target {
-                Target::Path(p) if is_audio(p) && p.is_file() => out.paths.push(p.clone()),
-                _ => out.skipped += 1,
-            }
-        }
-        out
+    pub fn tracks(&self, is_audio: impl Fn(&Path) -> bool + Sync) -> Tracks {
+        let playable = |i: &Item| i.target.path().filter(|p| is_audio(p) && p.is_file()).map(Path::to_path_buf);
+        let paths: Vec<PathBuf> = crate::fsx::map_parallel(&self.items, CHECKERS, playable).into_iter().flatten().collect();
+        let skipped = self.items.len() - paths.len();
+        Tracks { paths, skipped }
     }
 
-    #[allow(dead_code)]
-    pub fn to_string(&self, playlist_path: &Path) -> String {
-        let base = playlist_path.parent().unwrap_or_else(|| Path::new(""));
-        self.render(Some(base))
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        crate::fsx::write_atomic(path, self.render().as_bytes())
     }
 
-    pub fn to_string_absolute(&self) -> String {
-        self.render(None)
-    }
-
-    fn render(&self, relative_to_dir: Option<&Path>) -> String {
+    fn render(&self) -> String {
         let mut out = String::from("#EXTM3U\n");
         for item in &self.items {
-            let line = match &item.target {
-                Target::Path(p) => match relative_to_dir {
-                    Some(base) => path_text(&relative_to(p, base)),
-                    None => path_text(p),
-                },
-                Target::Url(u) => u.clone(),
-            };
             if item.title.is_some() || item.duration.is_some() {
                 let secs = item.duration.map_or(-1, |d| d.round() as i64);
                 let title = item.title.as_deref().unwrap_or("");
                 out.push_str(&format!("#EXTINF:{secs},{}\n", one_line(title)));
             }
-            out.push_str(&one_line(&line));
+            out.push_str(&match &item.target {
+                Target::Path(path) => one_line(&path_text(path)),
+                Target::Url(url) => one_line(url),
+            });
             out.push('\n');
         }
         out
     }
-
-    #[allow(dead_code)]
-    pub fn save(&self, path: &Path) -> io::Result<()> {
-        write_atomic(path, &self.to_string(path))
-    }
-
-    pub fn save_absolute(&self, path: &Path) -> io::Result<()> {
-        write_atomic(path, &self.to_string_absolute())
-    }
-}
-
-fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    fs::write(&tmp, text)?;
-    fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = fs::remove_file(&tmp);
-    })
 }
 
 pub fn is_playlist(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("m3u") || e.eq_ignore_ascii_case("m3u8"))
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("m3u") || e.eq_ignore_ascii_case("m3u8"))
 }
 
 fn decode(bytes: &[u8]) -> String {
@@ -171,11 +147,7 @@ fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
 
 fn parse_extinf(info: &str) -> (Option<f64>, String) {
     let (head, title) = info.split_once(',').unwrap_or((info, ""));
-    let duration = head
-        .split_whitespace()
-        .next()
-        .and_then(|w| w.parse::<f64>().ok())
-        .filter(|d| d.is_finite() && *d >= 0.0);
+    let duration = head.split_whitespace().next().and_then(|w| w.parse::<f64>().ok()).filter(|d| d.is_finite() && *d >= 0.0);
     (duration, title.trim().to_string())
 }
 
@@ -229,12 +201,13 @@ fn percent_decode(s: &str) -> String {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
-                out.push(h * 16 + l);
-                i += 3;
-                continue;
-            }
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2]))
+        {
+            out.push(h * 16 + l);
+            i += 3;
+            continue;
         }
         out.push(b[i]);
         i += 1;
@@ -247,11 +220,7 @@ fn hex(c: u8) -> Option<u8> {
 }
 
 fn native_path(line: &str) -> PathBuf {
-    if cfg!(windows) || !line.contains('\\') || line.contains('/') {
-        PathBuf::from(line)
-    } else {
-        PathBuf::from(line.replace('\\', "/"))
-    }
+    if cfg!(windows) || !line.contains('\\') || line.contains('/') { PathBuf::from(line) } else { PathBuf::from(line.replace('\\', "/")) }
 }
 
 fn clean(path: &Path) -> PathBuf {
@@ -270,26 +239,6 @@ fn clean(path: &Path) -> PathBuf {
         }
     }
     out.iter().map(|c| c.as_os_str()).collect()
-}
-
-fn relative_to(path: &Path, base: &Path) -> PathBuf {
-    if path.is_absolute() != base.is_absolute() {
-        return path.to_path_buf();
-    }
-    let p: Vec<Component> = path.components().collect();
-    let b: Vec<Component> = base.components().collect();
-    let common = p.iter().zip(&b).take_while(|(x, y)| x == y).count();
-    if common == 0 || (path.is_absolute() && common == 1) {
-        return path.to_path_buf();
-    }
-    let mut out = PathBuf::new();
-    for _ in common..b.len() {
-        out.push("..");
-    }
-    for c in &p[common..] {
-        out.push(c.as_os_str());
-    }
-    if out.as_os_str().is_empty() { PathBuf::from(".") } else { out }
 }
 
 fn path_text(p: &Path) -> String {
@@ -342,10 +291,7 @@ mod tests {
 
     #[test]
     fn windows_paths_urls_and_file_urls() {
-        let pl = Playlist::parse(
-            b"..\\Other Music\\Bar.mp3\nhttp://x.example/live\nfile:///Users/me/My%20Song.mp3\nC:\\Music\\a.mp3\n",
-            Path::new("/pl"),
-        );
+        let pl = Playlist::parse(b"..\\Other Music\\Bar.mp3\nhttp://x.example/live\nfile:///Users/me/My%20Song.mp3\nC:\\Music\\a.mp3\n", Path::new("/pl"));
         let t = p(&pl.items);
         if !cfg!(windows) {
             assert_eq!(t[0], &Target::Path("/Other Music/Bar.mp3".into()));
@@ -390,7 +336,7 @@ mod tests {
     }
 
     #[test]
-    fn writes_relative_paths_and_round_trips() {
+    fn writes_full_paths_and_round_trips() {
         let pl = Playlist {
             items: vec![
                 Item::path("/m/Rock/a.flac").with_info("A\nB", Some(200.4)),
@@ -399,11 +345,8 @@ mod tests {
                 Item { target: Target::Url("http://s/x".into()), title: None, duration: None },
             ],
         };
-        let text = pl.to_string(Path::new("/m/lists/mix.m3u8"));
-        assert_eq!(
-            text,
-            "#EXTM3U\n#EXTINF:200,A B\n../Rock/a.flac\nb.mp3\n/other/c.mp3\nhttp://s/x\n"
-        );
+        let text = pl.render();
+        assert_eq!(text, "#EXTM3U\n#EXTINF:200,A B\n/m/Rock/a.flac\n/m/lists/b.mp3\n/other/c.mp3\nhttp://s/x\n");
         let back = Playlist::parse(text.as_bytes(), Path::new("/m/lists"));
         assert_eq!(back.items.len(), 4);
         assert_eq!(back.items[0].title.as_deref(), Some("A B"));
@@ -416,18 +359,14 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("a.mp3"), b"x").unwrap();
         fs::write(dir.join("other.m3u"), b"a.mp3\n").unwrap();
-        fs::write(
-            dir.join("mix.m3u8"),
-            b"a.mp3\ngone.mp3\nother.m3u\nhttp://s/x\n",
-        )
-        .unwrap();
+        fs::write(dir.join("mix.m3u8"), b"a.mp3\ngone.mp3\nother.m3u\nhttp://s/x\n").unwrap();
         let pl = Playlist::open(&dir.join("mix.m3u8")).unwrap();
         let t = pl.tracks(|p| p.extension().is_some_and(|e| e == "mp3"));
         assert_eq!(t.paths, vec![dir.join("a.mp3")]);
         assert_eq!(t.skipped, 3);
         pl.save(&dir.join("copy.m3u8")).unwrap();
         assert!(!dir.join("copy.m3u8.tmp").exists());
-        let full = pl.to_string_absolute();
+        let full = pl.render();
         assert!(full.contains(&format!("{}", dir.join("a.mp3").display())), "{full}");
         assert!(is_playlist(&dir.join("copy.M3U8")));
         fs::remove_dir_all(&dir).unwrap();

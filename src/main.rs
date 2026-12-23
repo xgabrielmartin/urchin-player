@@ -1,20 +1,8 @@
 mod albums;
 mod app;
 mod audio;
+mod bands;
 mod bokeh;
-mod lines;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-mod mediakeys;
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-mod mediakeys {
-    pub struct Media;
-    impl Media {
-        pub fn start() -> Option<Media> {
-            None
-        }
-    }
-}
-mod synthwave;
 mod club_lights;
 mod decode;
 mod eq;
@@ -22,40 +10,58 @@ mod fingerprint;
 mod fsx;
 mod galaxy;
 mod library;
+mod lines;
+mod lock;
 mod m3u;
-mod night_sky;
 mod marks;
+mod mediakeys;
+mod night_sky;
 mod order;
+mod picture;
 mod playlists;
 mod queue;
 mod reveal;
 mod ring;
+#[rustfmt::skip]
+mod scope_tui;
+mod scopes;
+mod scroll;
 mod search;
 mod settings;
 mod slider;
-mod scope_tui;
-mod scopes;
 mod spectrum;
+mod synthwave;
 mod theme;
 mod trace;
 mod ui;
-mod viz;
 mod visuals;
+mod viz;
 mod wav_info;
 
-use std::io::{self, stdout, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::ffi::OsStr;
+use std::io::{self, Write, stdout};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
-use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind};
+use crossterm::cursor::Show;
+use crossterm::event::{self, DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture, Event, KeyEventKind};
 use crossterm::execute;
-use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
-use ratatui::backend::CrosstermBackend;
+use crossterm::style::Print;
+use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, SetTitle, disable_raw_mode, enable_raw_mode};
 use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
+
+use crate::mediakeys::MediaEvent;
 
 const FRAME_BUFFER: usize = 64 * 1024;
+
+const MIN_REDRAW: Duration = Duration::from_millis(16);
+
+const MOST_EVENTS: usize = 256;
+
+#[cfg(unix)]
+const LAST_SAVES: Duration = Duration::from_secs(1);
 
 const IDLE_FRAME: &[u8] = b"\x1b[39m\x1b[49m\x1b[59m\x1b[0m\x1b[?25l";
 
@@ -82,23 +88,41 @@ impl Write for FrameOut {
 }
 
 fn restore_terminal() {
-    print!("\x1b[23;0t\x1b]22;default\x1b\\");
+    let _ = execute!(stdout(), Print("\x1b[23;0t\x1b]22;default\x1b\\"));
     let _ = disable_raw_mode();
-    let _ = execute!(stdout(), crossterm::event::DisableFocusChange, DisableMouseCapture, LeaveAlternateScreen, crossterm::cursor::Show);
+    let _ = execute!(stdout(), DisableFocusChange, DisableMouseCapture, LeaveAlternateScreen, Show);
+}
+
+struct Screen;
+
+impl Screen {
+    fn take() -> io::Result<Screen> {
+        enable_raw_mode()?;
+        let screen = Screen;
+        execute!(stdout(), Print("\x1b[22;0t"), EnterAlternateScreen, EnableMouseCapture, EnableFocusChange, SetTitle("Urchin"))?;
+        Ok(screen)
+    }
+}
+
+impl Drop for Screen {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            restore_terminal();
+        }
+    }
 }
 
 fn main() -> anyhow::Result<()> {
-    let arg = std::env::args().nth(1);
-    if matches!(arg.as_deref(), Some("-h" | "--help")) {
-        println!("usage: urchin [FOLDER]\n\nOpens Urchin Player at FOLDER (default: your music folder).");
-        return Ok(());
+    let arg = std::env::args_os().nth(1);
+    let text = arg.as_deref().and_then(OsStr::to_str);
+    if matches!(text, Some("-h" | "--help")) {
+        return Ok(writeln!(stdout(), "usage: urchin [FOLDER]\n\nOpens Urchin Player at FOLDER (default: your music folder).")?);
     }
-    if matches!(arg.as_deref(), Some("-V" | "--version")) {
-        println!("Urchin Player {}", env!("CARGO_PKG_VERSION"));
-        return Ok(());
+    if matches!(text, Some("-V" | "--version")) {
+        return Ok(writeln!(stdout(), "Urchin Player {}", env!("CARGO_PKG_VERSION"))?);
     }
-    let start = arg.map(|a| {
-        let p = PathBuf::from(fsx::expand_tilde(&a));
+    let start = arg.as_ref().map(|a| {
+        let p = text.map_or_else(|| PathBuf::from(a), |t| PathBuf::from(fsx::expand_tilde(t)));
         std::fs::canonicalize(&p).unwrap_or(p)
     });
 
@@ -116,87 +140,93 @@ fn main() -> anyhow::Result<()> {
 
     trace::init();
     let mut app = app::App::new(start);
-    app.enable_media_controls();
+    let (tx, incoming) = mpsc::channel();
+    let media = tx.clone();
+    app.enable_media_controls(move |event| {
+        let _ = media.send(Incoming::Media(event));
+    });
     app.restore_queue();
     app.restore_order();
     app.use_tag_cache();
     app.follow_moved_files();
 
-    enable_raw_mode()?;
-    print!("\x1b[22;0t");
-    execute!(stdout(), EnterAlternateScreen, EnableMouseCapture, crossterm::event::EnableFocusChange, crossterm::terminal::SetTitle("Urchin"))?;
+    let screen = Screen::take()?;
     let out = FrameOut { frame: Vec::with_capacity(FRAME_BUFFER), out: stdout() };
     let mut terminal = Terminal::new(CrosstermBackend::new(out))?;
     terminal.hide_cursor()?;
 
-    let result = run(&mut terminal, &mut app);
+    #[cfg(unix)]
+    watch_signals(app.engine.muter(), tx.clone());
+    input_thread(tx);
+    let result = run(&mut terminal, &mut app, &incoming);
     trace::tlog!("quit: main loop ended ({})", if result.is_ok() { "normal" } else { "terminal error" });
     let _ = terminal.backend_mut().flush();
 
     app.engine.stop_now();
     app.save_on_exit();
-    restore_terminal();
+    drop(screen);
     result
 }
 
-fn watch_hangup(muter: audio::Muter) -> Arc<AtomicBool> {
-    let flag = Arc::new(AtomicBool::new(false));
-    #[cfg(unix)]
-    {
-        use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
-        if let Ok(mut signals) = signal_hook::iterator::Signals::new([SIGHUP, SIGTERM, SIGINT]) {
-            let flag = flag.clone();
-            let _ = std::thread::Builder::new().name("urchin-signals".into()).spawn(move || {
-                if signals.forever().next().is_some() {
-                    muter.mute();
-                    flag.store(true, Ordering::Relaxed);
-                    std::thread::sleep(Duration::from_millis(300));
-                    muter.save_eq();
-                    std::process::exit(0);
-                }
-            });
+#[cfg(unix)]
+fn watch_signals(muter: audio::Muter, tx: mpsc::Sender<Incoming>) {
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+    let Ok(mut signals) = signal_hook::iterator::Signals::new([SIGHUP, SIGTERM, SIGINT]) else { return };
+    let _ = std::thread::Builder::new().name("urchin-signals".into()).spawn(move || {
+        if signals.forever().next().is_some() {
+            muter.mute();
+            let _ = tx.send(Incoming::Quit("signal (tab closed, or asked to stop)"));
+            std::thread::sleep(LAST_SAVES);
+            muter.save_eq();
+            std::process::exit(0);
         }
-    }
-    #[cfg(not(unix))]
-    let _ = muter;
-    flag
+    });
 }
 
-fn terminal_gone() -> bool {
-    #[cfg(unix)]
-    unsafe {
-        return libc::getppid() == 1 || libc::isatty(0) == 0;
-    }
-    #[allow(unreachable_code)]
-    false
+#[cfg(unix)]
+fn terminal_watch() -> impl Fn() -> bool {
+    use std::io::IsTerminal;
+    use std::os::unix::process::parent_id;
+    let parent = parent_id();
+    move || parent_id() != parent || !io::stdin().is_terminal()
 }
 
-fn input_thread() -> mpsc::Receiver<Event> {
-    let (tx, rx) = mpsc::channel();
+#[cfg(not(unix))]
+fn terminal_watch() -> impl Fn() -> bool {
+    || false
+}
+
+enum Incoming {
+    Terminal(Event),
+    Media(MediaEvent),
+    Quit(&'static str),
+}
+
+fn input_thread(tx: mpsc::Sender<Incoming>) {
     std::thread::Builder::new()
         .name("urchin-input".into())
         .spawn(move || {
             while let Ok(ev) = event::read() {
-                if tx.send(ev).is_err() {
-                    break;
+                if tx.send(Incoming::Terminal(ev)).is_err() {
+                    return;
                 }
             }
+            let _ = tx.send(Incoming::Quit("terminal closed"));
         })
         .expect("input thread");
-    rx
 }
 
-fn run(terminal: &mut Terminal<CrosstermBackend<FrameOut>>, app: &mut app::App) -> anyhow::Result<()> {
-    let hangup = watch_hangup(app.engine.muter());
-    let input = input_thread();
+fn run(terminal: &mut Terminal<CrosstermBackend<FrameOut>>, app: &mut app::App, incoming: &mpsc::Receiver<Incoming>) -> anyhow::Result<()> {
+    let terminal_gone = terminal_watch();
     let mut pointer = "default";
     loop {
-        if hangup.load(Ordering::Relaxed) || terminal_gone() {
-            trace::tlog!("quit: {}", if hangup.load(Ordering::Relaxed) { "signal (tab closed, or asked to stop)" } else { "terminal gone" });
+        if terminal_gone() {
+            trace::tlog!("quit: terminal gone");
             app.engine.stop_now();
             return Ok(());
         }
         app.tick();
+        let drawn = Instant::now();
         terminal.draw(|f| ui::draw(f, app))?;
         if !app.osc_out.is_empty() {
             let out = terminal.backend_mut();
@@ -212,33 +242,26 @@ fn run(terminal: &mut Terminal<CrosstermBackend<FrameOut>>, app: &mut app::App) 
             let _ = write!(out, "\x1b]22;{shape}\x1b\\");
             let _ = out.flush();
         }
-        match input.recv_timeout(app.frame_interval()) {
-            Ok(ev) => {
-                let mut next = Some(ev);
-                let mut n = 0;
-                while let Some(ev) = next.take() {
-                    match ev {
-                        Event::Key(k) if k.kind != KeyEventKind::Release => app.on_key(k),
-                        Event::Mouse(m) => app.on_mouse(m),
-                        Event::FocusGained => app.on_focus(),
-                        Event::FocusLost => app.on_focus_lost(),
-                        _ => {}
-                    }
-                    n += 1;
-                    if app.quit || n >= 256 {
-                        break;
-                    }
-                    next = input.try_recv().ok();
+        let mut wait = app.frame_interval();
+        for _ in 0..MOST_EVENTS {
+            match incoming.recv_timeout(wait) {
+                Ok(Incoming::Terminal(Event::Key(k))) if k.kind != KeyEventKind::Release => app.on_key(k),
+                Ok(Incoming::Terminal(Event::Mouse(m))) => app.on_mouse(m),
+                Ok(Incoming::Terminal(Event::FocusGained)) => app.on_focus(),
+                Ok(Incoming::Terminal(Event::FocusLost)) => app.on_focus_lost(),
+                Ok(Incoming::Terminal(_)) => {}
+                Ok(Incoming::Media(event)) => app.on_media(event),
+                Err(_) => break,
+                Ok(Incoming::Quit(why)) => {
+                    trace::tlog!("quit: {why}");
+                    app.engine.stop_now();
+                    return Ok(());
                 }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                app.engine.stop_now();
+            if app.quit {
                 return Ok(());
             }
-        }
-        if app.quit {
-            return Ok(());
+            wait = MIN_REDRAW.saturating_sub(drawn.elapsed());
         }
     }
 }

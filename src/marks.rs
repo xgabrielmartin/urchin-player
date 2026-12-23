@@ -82,7 +82,6 @@ impl Marks<usize> {
     pub fn sorted(&self) -> Vec<usize> {
         self.set.iter().copied().collect()
     }
-
 }
 
 pub fn block_moves(ticked: &[usize], delta: isize, len: usize, can: impl Fn(usize) -> bool) -> Vec<(usize, usize)> {

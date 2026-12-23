@@ -12,17 +12,7 @@ Urchin itself is MIT licensed. Crate licenses are for the versions in Cargo.lock
 | anyhow 1.0.104 | MIT OR Apache-2.0 |
 | approx 0.5.1 | Apache-2.0 |
 | ar_archive_writer 0.5.5 | Apache-2.0 WITH LLVM-exception |
-| async-broadcast 0.7.2 | MIT OR Apache-2.0 |
-| async-channel 2.5.0 | Apache-2.0 OR MIT |
-| async-executor 1.14.1 | Apache-2.0 OR MIT |
-| async-io 2.6.0 | Apache-2.0 OR MIT |
-| async-lock 3.5.0 | Apache-2.0 OR MIT |
-| async-process 2.5.0 | Apache-2.0 OR MIT |
-| async-recursion 1.2.0 | MIT OR Apache-2.0 |
-| async-signal 0.2.14 | Apache-2.0 OR MIT |
-| async-task 4.7.1 | Apache-2.0 OR MIT |
 | async-trait 0.1.92 | MIT OR Apache-2.0 |
-| atomic-waker 1.1.2 | Apache-2.0 OR MIT |
 | audio-codec-algorithms 0.8.1 | 0BSD OR Apache-2.0 |
 | audioadapter 5.0.0 | MIT OR Apache-2.0 |
 | audioadapter-buffers 5.2.0 | MIT OR Apache-2.0 |
@@ -37,7 +27,6 @@ Urchin itself is MIT licensed. Crate licenses are for the versions in Cargo.lock
 | block 0.1.6 | MIT |
 | block-buffer 0.10.4 | MIT OR Apache-2.0 |
 | block2 0.6.2 | MIT |
-| blocking 1.7.0 | Apache-2.0 OR MIT |
 | bumpalo 3.20.4 | MIT OR Apache-2.0 |
 | by_address 1.2.1 | MIT OR Apache-2.0 |
 | bytemuck 1.25.2 | Zlib OR Apache-2.0 OR MIT |
@@ -50,7 +39,6 @@ Urchin itself is MIT licensed. Crate licenses are for the versions in Cargo.lock
 | clang-sys 1.9.1 | Apache-2.0 |
 | combine 4.6.9 | MIT |
 | compact_str 0.9.1 | MIT |
-| concurrent-queue 2.5.0 | Apache-2.0 OR MIT |
 | convert_case 0.10.0 | MIT |
 | core-foundation 0.10.1 | MIT OR Apache-2.0 |
 | core-foundation-sys 0.8.7 | MIT OR Apache-2.0 |
@@ -60,7 +48,6 @@ Urchin itself is MIT licensed. Crate licenses are for the versions in Cargo.lock
 | cpal 0.18.2 | Apache-2.0 |
 | cpufeatures 0.2.17 | MIT OR Apache-2.0 |
 | critical-section 1.2.0 | MIT OR Apache-2.0 |
-| crossbeam-utils 0.8.23 | MIT OR Apache-2.0 |
 | crossterm 0.29.0 | MIT |
 | crossterm_winapi 0.9.1 | MIT |
 | crypto-common 0.1.7 | MIT OR Apache-2.0 |
@@ -83,13 +70,9 @@ Urchin itself is MIT licensed. Crate licenses are for the versions in Cargo.lock
 | document-features 0.2.12 | MIT OR Apache-2.0 |
 | either 1.19.0 | MIT OR Apache-2.0 |
 | endi 1.1.1 | MIT |
-| enumflags2 0.7.12 | MIT OR Apache-2.0 |
-| enumflags2_derive 0.7.12 | MIT OR Apache-2.0 |
 | equivalent 1.0.3 | Apache-2.0 OR MIT |
 | errno 0.3.15 | MIT OR Apache-2.0 |
 | euclid 0.22.14 | MIT OR Apache-2.0 |
-| event-listener 5.4.2 | Apache-2.0 OR MIT |
-| event-listener-strategy 0.5.4 | Apache-2.0 OR MIT |
 | extended 0.1.0 | MIT |
 | fancy-regex 0.11.0 | MIT |
 | fastrand 2.5.0 | Apache-2.0 OR MIT |
@@ -107,7 +90,6 @@ Urchin itself is MIT licensed. Crate licenses are for the versions in Cargo.lock
 | foreign-types-shared 0.3.1 | MIT/Apache-2.0 |
 | futures-core 0.3.34 | MIT OR Apache-2.0 |
 | futures-io 0.3.34 | MIT OR Apache-2.0 |
-| futures-lite 2.6.1 | Apache-2.0 OR MIT |
 | futures-task 0.3.34 | MIT OR Apache-2.0 |
 | futures-util 0.3.34 | MIT OR Apache-2.0 |
 | Game Music Emu (libgme) | LGPL-2.1-or-later |
@@ -188,7 +170,6 @@ Urchin itself is MIT licensed. Crate licenses are for the versions in Cargo.lock
 | palette 0.7.7 | MIT OR Apache-2.0 |
 | palette_derive 0.7.7 | MIT OR Apache-2.0 |
 | palette_math 0.7.7 | MIT OR Apache-2.0 |
-| parking 2.2.1 | Apache-2.0 OR MIT |
 | parking_lot 0.12.5 | MIT OR Apache-2.0 |
 | parking_lot_core 0.9.12 | MIT OR Apache-2.0 |
 | pest 2.9.6 | MIT OR Apache-2.0 |
@@ -201,11 +182,8 @@ Urchin itself is MIT licensed. Crate licenses are for the versions in Cargo.lock
 | phf_generator 0.11.3 | MIT |
 | phf_macros 0.11.3 | MIT |
 | phf_shared 0.11.3 | MIT |
-| pin-project-lite 0.2.17 | Apache-2.0 OR MIT |
-| piper 0.2.5 | MIT OR Apache-2.0 |
+| pin-project-lite 0.2.19 | Apache-2.0 OR MIT |
 | pkg-config 0.3.34 | MIT OR Apache-2.0 |
-| polling 3.11.0 | Apache-2.0 OR MIT |
-| pollster 1.0.3 | MIT OR Apache-2.0 |
 | portable-atomic 1.15.0 | Apache-2.0 OR MIT |
 | powerfmt 0.2.1 | MIT OR Apache-2.0 |
 | primal-check 0.3.4 | MIT OR Apache-2.0 |
@@ -243,10 +221,10 @@ Urchin itself is MIT licensed. Crate licenses are for the versions in Cargo.lock
 | scope-tui (alemi.dev) | MIT |
 | scopeguard 1.2.0 | MIT OR Apache-2.0 |
 | semver 1.0.28 | MIT OR Apache-2.0 |
-| serde 1.0.229 | MIT OR Apache-2.0 |
-| serde_core 1.0.229 | MIT OR Apache-2.0 |
-| serde_derive 1.0.229 | MIT OR Apache-2.0 |
-| serde_json 1.0.154 | MIT OR Apache-2.0 |
+| serde 1.0.230 | MIT OR Apache-2.0 |
+| serde_core 1.0.230 | MIT OR Apache-2.0 |
+| serde_derive 1.0.230 | MIT OR Apache-2.0 |
+| serde_json 1.0.157 | MIT OR Apache-2.0 |
 | serde_repr 0.1.21 | MIT OR Apache-2.0 |
 | sha2 0.10.9 | MIT OR Apache-2.0 |
 | shlex 2.0.1 | MIT OR Apache-2.0 |
@@ -259,7 +237,7 @@ Urchin itself is MIT licensed. Crate licenses are for the versions in Cargo.lock
 | siphasher 1.0.4 | MIT OR Apache-2.0 |
 | slab 0.4.12 | MIT |
 | smallvec 1.16.6 | MIT OR Apache-2.0 |
-| socket2 0.6.5 | MIT OR Apache-2.0 |
+| socket2 0.6.7 | MIT OR Apache-2.0 |
 | souvlaki 0.9.3 | MIT |
 | stacker 0.1.25 | MIT OR Apache-2.0 |
 | static_assertions 1.1.0 | MIT OR Apache-2.0 |
@@ -298,7 +276,7 @@ Urchin itself is MIT licensed. Crate licenses are for the versions in Cargo.lock
 | time 0.3.55 | MIT OR Apache-2.0 |
 | time-core 0.1.9 | MIT OR Apache-2.0 |
 | tinyvec 1.13.3 | Zlib OR Apache-2.0 OR MIT |
-| tokio 1.54.1 | MIT |
+| tokio 1.55.0 | MIT |
 | toml_datetime 1.1.3+spec-1.1.0 | MIT OR Apache-2.0 |
 | toml_edit 0.25.19+spec-1.1.0 | MIT OR Apache-2.0 |
 | toml_parser 1.1.5+spec-1.1.0 | MIT OR Apache-2.0 |
@@ -346,23 +324,21 @@ Urchin itself is MIT licensed. Crate licenses are for the versions in Cargo.lock
 | windows-future 0.3.2 | MIT OR Apache-2.0 |
 | windows-implement 0.60.2 | MIT OR Apache-2.0 |
 | windows-interface 0.59.3 | MIT OR Apache-2.0 |
+| windows-link 0.101.0 | MIT OR Apache-2.0 |
 | windows-link 0.2.1 | MIT OR Apache-2.0 |
 | windows-numerics 0.3.1 | MIT OR Apache-2.0 |
 | windows-result 0.4.1 | MIT OR Apache-2.0 |
 | windows-strings 0.5.1 | MIT OR Apache-2.0 |
+| windows-sys 0.101.0 | MIT OR Apache-2.0 |
 | windows-sys 0.61.2 | MIT OR Apache-2.0 |
 | windows-threading 0.2.1 | MIT OR Apache-2.0 |
 | winnow 1.0.5 | MIT |
 | wit-bindgen 0.57.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
-| zbus 5.19.0 | MIT |
-| zbus 6.3.0 | MIT |
-| zbus_macros 5.19.0 | MIT |
-| zbus_macros 6.3.0 | MIT |
-| zbus_names 4.3.5 | MIT |
-| zbus_utils 6.1.0 | MIT |
-| zcheapstr 1.2.0 | MIT |
+| zbus 6.8.0 | MIT |
+| zbus_macros 6.8.0 | MIT |
+| zbus_utils 6.2.0 | MIT |
+| zcheapstr 1.4.0 | MIT |
 | zmij 1.0.23 | MIT |
-| zruntime 0.2.3 | MIT |
-| zvariant 5.15.1 | MIT |
-| zvariant_derive 5.15.1 | MIT |
-| zvariant_utils 4.2.0 | MIT |
+| zocket 0.2.1 | MIT |
+| zoter 0.3.0 | MIT |
+| zruntime 0.2.5 | MIT |

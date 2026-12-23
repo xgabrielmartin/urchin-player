@@ -1,5 +1,7 @@
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, TryLockError};
+use std::sync::{Mutex, MutexGuard};
+
+use crate::lock::Lock;
 
 pub struct Ring {
     buf: Box<[AtomicU32]>,
@@ -50,18 +52,14 @@ impl Ring {
     }
 
     pub fn reader(&self) -> Option<Reader<'_>> {
-        let gate = match self.gate.try_lock() {
-            Ok(g) => g,
-            Err(TryLockError::Poisoned(p)) => p.into_inner(),
-            Err(TryLockError::WouldBlock) => return None,
-        };
+        let gate = self.gate.if_free()?;
         let tail = self.tail.load(Ordering::Relaxed);
         let head = self.head.load(Ordering::Acquire);
         Some(Reader { ring: self, tail, head, _gate: gate })
     }
 
     pub fn exclusive<R>(&self, f: impl FnOnce(&mut Exclusive<'_>) -> R) -> R {
-        let _gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        let _gate = self.gate.locked();
         f(&mut Exclusive { ring: self })
     }
 
@@ -85,10 +83,7 @@ impl Reader<'_> {
         }
         let slot = ((self.tail & self.ring.mask) * 2) as usize;
         self.tail += 1;
-        Some((
-            f32::from_bits(self.ring.buf[slot].load(Ordering::Relaxed)),
-            f32::from_bits(self.ring.buf[slot + 1].load(Ordering::Relaxed)),
-        ))
+        Some((f32::from_bits(self.ring.buf[slot].load(Ordering::Relaxed)), f32::from_bits(self.ring.buf[slot + 1].load(Ordering::Relaxed))))
     }
 }
 

@@ -1,4 +1,189 @@
-use super::*;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use super::options::{crossfade_label, replaygain_name};
+use super::{App, NameFor, OpenMode, Overlay, View};
+use crate::audio::{Repeat, ReplayGain, State};
+use crate::fsx::{self, Entry, Kind};
+use crate::playlists;
+use crate::reveal;
+use crate::settings::Visual;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Action {
+    OpenFolder,
+    ImportPlaylist,
+    NewPlaylist,
+    RenamePlaylist(PathBuf),
+    DeletePlaylist(PathBuf),
+    Playlists,
+    Queue,
+    Library,
+    LibraryShowSongs,
+    LibraryShow,
+    Search,
+    SearchPlay,
+    SearchPlayNext,
+    SearchAddToQueue,
+    SearchShow,
+    PlayNext,
+    AddToQueue,
+    QueuePlay,
+    QueueMoveUp,
+    QueueMoveDown,
+    MoveSongUp,
+    MoveSongDown,
+    ResetOrder,
+    QueueRemove,
+    ClearQueue,
+    ShuffleQueue,
+    SaveQueue,
+    AddToPlaylistMenu(PathBuf),
+    AddToPlaylist { playlist: PathBuf, songs: Arc<[PathBuf]> },
+    ClearTicks,
+    OpenRecent(PathBuf),
+    OpenPinned(PathBuf),
+    ClearRecent,
+    Quit,
+    PlayPause,
+    Next,
+    NextAlbum,
+    Previous,
+    Stop,
+    SeekBy(f64),
+    VolumeBy(f32),
+    ToggleRepeat(Repeat),
+    ToggleShuffleAlbums,
+    ToggleContinue,
+    Reveal(PathBuf),
+    CopyPath(PathBuf),
+    Theme,
+    Equalizer,
+    EqPreset(u8),
+    EqSavePreset,
+    EqMyPresetMenu(u8),
+    EqRenamePreset(u8),
+    EqDeletePreset(u8),
+    ToggleEq,
+    CrossfadeMenu,
+    SetCrossfade(u32),
+    ReplayGainMenu,
+    SetReplayGain(ReplayGain),
+    SetFlipped(bool),
+    ToggleCompact,
+    ToggleVisual(Visual),
+    MusicFolder,
+    ToggleHidden,
+    PlaySelection,
+    ShuffleSelection,
+    TogglePinSelection,
+    OpenSelection,
+    Help,
+    About,
+}
+
+#[derive(Clone)]
+pub struct MenuItem {
+    pub label: String,
+    pub shortcut: &'static str,
+    pub action: Option<Action>,
+    pub checked: Option<bool>,
+    pub heading: bool,
+}
+
+impl MenuItem {
+    pub(super) fn new(label: impl Into<String>, shortcut: &'static str, action: Action) -> MenuItem {
+        MenuItem { label: label.into(), shortcut, action: Some(action), checked: None, heading: false }
+    }
+    pub(super) fn sep() -> MenuItem {
+        MenuItem { label: String::new(), shortcut: "", action: None, checked: None, heading: false }
+    }
+    pub(super) fn heading(label: &str) -> MenuItem {
+        MenuItem { label: label.into(), shortcut: "", action: None, checked: None, heading: true }
+    }
+    pub fn is_separator(&self) -> bool {
+        self.action.is_none() && self.label.is_empty()
+    }
+}
+
+pub const MENUS: &[&str] = &["File", "Playback", "Settings", "Help"];
+
+pub struct OpenMenu {
+    pub items: Vec<MenuItem>,
+    pub anchor: Anchor,
+    pub title_index: Option<usize>,
+    pub hover: Option<usize>,
+    pub offset: usize,
+    pub clicked: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Anchor {
+    At { x: u16, y: u16 },
+    Click { col: u16, row: u16 },
+}
+
+impl Anchor {
+    pub(super) fn as_click(self) -> Anchor {
+        match self {
+            Anchor::At { x, y } => Anchor::Click { col: x, row: y.saturating_sub(1) },
+            click => click,
+        }
+    }
+}
+
+impl OpenMenu {
+    pub(super) fn hover_next(&mut self, step: isize) {
+        let len = self.items.len();
+        let Some(last) = len.checked_sub(1) else { return };
+        let mut at = self.hover.unwrap_or(if step > 0 { last } else { 0 });
+        for _ in 0..len {
+            at = (at as isize + step).rem_euclid(len as isize) as usize;
+            if self.items[at].action.is_some() {
+                break;
+            }
+        }
+        self.hover = Some(at);
+    }
+
+    pub fn new(items: Vec<MenuItem>, anchor: Anchor) -> OpenMenu {
+        OpenMenu { items, anchor, title_index: None, hover: None, offset: 0, clicked: false }
+    }
+}
+
+pub(super) fn file_items(path: &Path) -> [MenuItem; 2] {
+    [MenuItem::new(reveal::label(), "", Action::Reveal(path.to_path_buf())), MenuItem::new("Copy Path", "", Action::CopyPath(path.to_path_buf()))]
+}
+
+pub fn menu_title_x(index: usize) -> u16 {
+    let mut x = 2u16;
+    for m in MENUS.iter().take(index) {
+        x += m.chars().count() as u16 + 3;
+    }
+    x
+}
+
+pub(super) fn menu_title_at(col: u16) -> Option<usize> {
+    MENUS.iter().enumerate().find_map(|(i, name)| {
+        let x = menu_title_x(i);
+        (col + 1 >= x && col < x + name.chars().count() as u16 + 1).then_some(i)
+    })
+}
+
+const VISUALIZER_MENU: [(&str, Visual); 12] = [
+    ("Bokeh", Visual::Bokeh),
+    ("Bokeh Light", Visual::BokehLight),
+    ("Club Lights", Visual::ClubLights),
+    ("Galaxy", Visual::Galaxy),
+    ("Lines", Visual::Lines),
+    ("Oscilloscope", Visual::Oscilloscope),
+    ("Spectroscope", Visual::Spectroscope),
+    ("Stereo", Visual::Spectrum),
+    ("SynthMoonWave", Visual::SynthMoonWave),
+    ("Synthwave", Visual::Synthwave),
+    ("Trace", Visual::Trace),
+    ("Vectorscope", Visual::Vectorscope),
+];
 
 impl App {
     pub fn file_menu_items(&self) -> Vec<MenuItem> {
@@ -31,10 +216,10 @@ impl App {
         match index {
             0 => self.file_menu_items(),
             1 => vec![
-                MenuItem { checked: Some(self.playlists.is_some()), ..MenuItem::new("Playlists", "", Action::Playlists) },
-                MenuItem { checked: Some(self.queue_view.is_some()), ..MenuItem::new("Queue", "Shift+W", Action::Queue) },
+                MenuItem { checked: Some(matches!(self.view, View::Playlists(_))), ..MenuItem::new("Playlists", "", Action::Playlists) },
+                MenuItem { checked: Some(matches!(self.view, View::Queue(_))), ..MenuItem::new("Queue", "Shift+W", Action::Queue) },
                 MenuItem::new("Search…", "/", Action::Search),
-                MenuItem { checked: Some(self.library.is_some()), ..MenuItem::new("Library", "I", Action::Library) },
+                MenuItem { checked: Some(matches!(self.view, View::Library(_))), ..MenuItem::new("Library", "I", Action::Library) },
                 MenuItem::sep(),
                 MenuItem::new(if self.status.state == State::Playing { "Pause" } else { "Play" }, "Space", Action::PlayPause),
                 MenuItem::new("Next", "N", Action::Next),
@@ -80,15 +265,12 @@ impl App {
                 MenuItem { checked: Some(self.settings.show_hidden), ..MenuItem::new("Show Hidden Folders", "", Action::ToggleHidden) },
             ])
             .collect(),
-            _ => vec![
-                MenuItem::new("Keyboard & Mouse", "F1", Action::Help),
-                MenuItem::new("About Urchin Player", "", Action::About),
-            ],
+            _ => vec![MenuItem::new("Keyboard & Mouse", "F1", Action::Help), MenuItem::new("About Urchin Player", "", Action::About)],
         }
     }
 
     pub(super) fn order_items(&self) -> Vec<MenuItem> {
-        let c = &self.levels[self.focus];
+        let c = &self.folders.levels[self.folders.focus];
         let Some(i) = c.selected else { return Vec::new() };
         let song = |i: usize| c.entries.get(i).is_some_and(|e| e.kind == Kind::Track);
         let mut v = Vec::new();
@@ -98,7 +280,7 @@ impl App {
         if song(i + 1) {
             v.push(MenuItem::new("Move Down", "Shift+J", Action::MoveSongDown));
         }
-        if self.order.is_custom(&c.dir) {
+        if self.folders.order.is_custom(&c.dir) {
             v.push(MenuItem::new("Reset Order", "", Action::ResetOrder));
         }
         if !v.is_empty() {
@@ -135,8 +317,8 @@ impl App {
     pub(super) fn put_away_menu_bar(&mut self) {
         self.menu = None;
         if self.settings.compact {
-            self.menu_peek = false;
-            self.menu_peek_held = true;
+            self.bars.menu_peek = false;
+            self.bars.menu_held = true;
         }
     }
 
@@ -148,87 +330,26 @@ impl App {
     }
 
     pub fn run(&mut self, action: Action) {
-        let menu_at = self.menu.as_ref().map(|m| m.anchor.as_click());
-        self.menu = None;
+        let at = self.menu.take().map_or(Anchor::Click { col: 2, row: 2 }, |m| m.anchor.as_click());
         match action {
-            Action::AddToPlaylistMenu(song) => {
-                let songs = self.ticked_songs().unwrap_or_else(|| vec![song]);
-                self.show_playlist_menu(songs, menu_at.unwrap_or(Anchor::Click { col: 2, row: 2 }));
-            }
-            Action::AddManyToPlaylist { playlist, songs } => {
-                let name = playlists::name_of(&playlist);
-                let (mut added, mut had) = (0, 0);
-                for song in &songs {
-                    match playlists::add_song(&playlist, song) {
-                        Ok(true) => added += 1,
-                        Ok(false) => had += 1,
-                        Err(e) => {
-                            self.say(format!("couldn't add to {name}: {e}"));
-                            return;
-                        }
-                    }
-                }
-                self.say(match (added, had) {
-                    (0, _) => format!("they are all in {name} already"),
-                    (n, 0) => format!("added {} to {name}", plural_songs(n)),
-                    (n, h) => format!("added {} to {name} ({h} were in it already)", plural_songs(n)),
-                });
-            }
+            Action::AddToPlaylistMenu(song) => self.show_playlist_menu(self.ticked_songs().unwrap_or_else(|| vec![song]), at),
+            Action::AddToPlaylist { playlist, songs } => self.add_to_playlist(&playlist, &songs),
             Action::ClearTicks => {
                 self.clear_ticks();
             }
-            Action::AddToPlaylist { playlist, song } => {
-                let name = playlists::name_of(&playlist);
-                let title = fsx::title_from_path(&song);
-                match playlists::add_song(&playlist, &song) {
-                    Ok(true) => self.say(format!("added {title} to {name}")),
-                    Ok(false) => self.say(format!("{title} is already in {name}")),
-                    Err(e) => self.say(format!("couldn't add to {name}: {e}")),
-                }
-            }
             Action::OpenFolder => self.show_open(OpenMode::Open),
             Action::ImportPlaylist => self.show_open(OpenMode::ImportPlaylists),
+            Action::MusicFolder => self.show_open(OpenMode::MusicFolder),
             Action::NewPlaylist => self.overlay = Some(Overlay::PlaylistName(String::new(), NameFor::New)),
-            Action::RenamePlaylist(path) => {
-                self.overlay = Some(Overlay::PlaylistName(playlists::name_of(&path), NameFor::Rename(path)));
-            }
-            Action::DeletePlaylist(path) => {
-                let name = playlists::name_of(&path);
-                let keep = self.playlists.as_ref().map(|v| (v.selected, v.files.clone()));
-                match playlists::delete(&path) {
-                    Ok(()) => {
-                        let select = keep.and_then(|(at, files)| {
-                            files.get(at + 1).or_else(|| at.checked_sub(1).and_then(|k| files.get(k))).cloned()
-                        });
-                        if self.playlists.is_some() {
-                            self.open_playlists(select);
-                        }
-                        self.say(format!("deleted {name}"));
-                    }
-                    Err(e) => self.say(format!("couldn't delete {name}: {e}")),
-                }
-            }
-            Action::Playlists => {
-                if self.playlists.take().is_none() {
-                    self.open_playlists(None);
-                }
-            }
-            Action::Queue => {
-                if self.queue_view.take().is_none() {
-                    self.open_queue();
-                }
-            }
-            Action::Library => {
-                if self.library.take().is_none() {
-                    self.open_library();
-                }
-            }
-            Action::LibraryShowSongs => {
-                let h = self.column_height;
-                if let Some(v) = self.library.as_mut() {
-                    v.show_songs(h);
-                }
-            }
+            Action::RenamePlaylist(path) => self.overlay = Some(Overlay::PlaylistName(playlists::name_of(&path), NameFor::Rename(path))),
+            Action::DeletePlaylist(path) => self.delete_playlist(&path),
+            Action::Playlists if matches!(self.view, View::Playlists(_)) => self.view = View::Folders,
+            Action::Playlists => self.open_playlists(None),
+            Action::Queue if matches!(self.view, View::Queue(_)) => self.view = View::Folders,
+            Action::Queue => self.open_queue(),
+            Action::Library if matches!(self.view, View::Library(_)) => self.view = View::Folders,
+            Action::Library => self.open_library(),
+            Action::LibraryShowSongs => self.library_show_songs(),
             Action::LibraryShow => self.library_show(),
             Action::Search => self.show_search(),
             Action::SearchPlay => self.search_play(),
@@ -247,156 +368,47 @@ impl App {
             Action::ClearQueue => self.clear_queue(),
             Action::ShuffleQueue => self.shuffle_queue(),
             Action::SaveQueue => self.save_queue(),
-            Action::MusicFolder => self.show_open(OpenMode::MusicFolder),
-            Action::OpenRecent(p) | Action::OpenPinned(p) => {
-                if p.is_dir() {
-                    self.open_folder(&p);
-                } else {
-                    self.say(format!("{} isn't available right now", fsx::contract_tilde(&p.to_string_lossy())));
-                }
-            }
-            Action::ClearRecent => {
-                self.settings.recent.clear();
-                self.settings.save();
-            }
+            Action::OpenRecent(dir) | Action::OpenPinned(dir) => self.open_known_folder(&dir),
+            Action::ClearRecent => self.change(|s| s.recent.clear()),
             Action::Quit => self.quit = true,
-            Action::PlayPause => {
-                let now = self.engine.status();
-                if now.state == State::Stopped && self.engine.caught_up(&now) {
-                    if self.queue_view.is_some() {
-                        self.queue_play();
-                    } else if self.library.is_some() {
-                        self.play_library(false);
-                    } else if self.playlists.is_some() {
-                        self.play_playlist(false);
-                    } else if let Some((e, col)) = self.selection_or_current() {
-                        self.play_entry(&e, col, false);
-                    }
-                } else {
-                    self.engine.toggle_pause();
-                }
-            }
+            Action::PlayPause => self.play_pause(),
             Action::Next => self.engine.next(),
             Action::NextAlbum => self.next_album(),
             Action::Previous => self.engine.previous(),
-            Action::Stop => self.engine.stop(),
-            Action::SeekBy(d) => self.engine.seek_by(d),
-            Action::VolumeBy(d) => self.set_volume(self.engine.volume() + d),
-            Action::Reveal(path) => {
-                self.watch_until = Some(Instant::now() + WATCH_FOR);
-                self.check_folders();
-                let tx = self.reveals.0.clone();
-                let _ = std::thread::Builder::new().name("urchin-reveal".into()).spawn(move || {
-                    let shown = crate::reveal::show(&path);
-                    let _ = tx.send((path, shown));
-                });
+            Action::Stop => {
+                self.reading_albums = None;
+                self.engine.stop();
             }
+            Action::SeekBy(seconds) => self.engine.seek_by(seconds),
+            Action::VolumeBy(by) => self.set_volume(self.engine.volume() + by),
+            Action::Reveal(path) => self.reveal(path),
             Action::CopyPath(path) => self.copy_path(&path, "copied the path"),
-            Action::ToggleContinue => {
-                self.settings.continue_folders = !self.settings.continue_folders;
-                self.settings.save();
-                self.say(if self.settings.continue_folders {
-                    "when a folder ends, the next folder plays"
-                } else {
-                    "playback stops when the folder ends"
-                });
-            }
-            Action::ToggleShuffleAlbums => {
-                self.settings.shuffle_albums = !self.settings.shuffle_albums;
-                self.settings.save();
-                self.say(if self.settings.shuffle_albums { "shuffle now mixes whole albums" } else { "shuffle now mixes single songs" });
-            }
-            Action::ToggleRepeat(mode) => {
-                self.settings.repeat = if self.settings.repeat == mode { Repeat::Off } else { mode };
-                self.engine.set_repeat(self.settings.repeat);
-                self.settings.save();
-            }
+            Action::ToggleContinue => self.toggle_continue(),
+            Action::ToggleShuffleAlbums => self.toggle_shuffle_albums(),
+            Action::ToggleRepeat(mode) => self.set_repeat(if self.settings.repeat == mode { Repeat::Off } else { mode }),
             Action::Theme => self.show_theme_picker(),
             Action::Equalizer => self.overlay = Some(Overlay::Equalizer),
             Action::ToggleEq => self.eq_toggle(),
-            Action::CrossfadeMenu => {
-                let items = CROSSFADE_CHOICES
-                    .iter()
-                    .map(|&s| MenuItem {
-                        checked: Some(self.settings.crossfade == s),
-                        ..MenuItem::new(if s == 0 { "Off".to_string() } else { format!("{s} seconds") }, "", Action::SetCrossfade(s))
-                    })
-                    .collect();
-                self.menu = Some(OpenMenu::new(items, menu_at.unwrap_or(Anchor::Click { col: 2, row: 2 })));
-            }
-            Action::SetCrossfade(s) => {
-                self.settings.crossfade = s;
-                self.engine.set_crossfade(s);
-                self.settings.save();
-                self.say(if s == 0 { "crossfade off: songs join without a gap".to_string() } else { format!("crossfade: {s} seconds between songs") });
-            }
-            Action::ReplayGainMenu => {
-                let items = [ReplayGain::Off, ReplayGain::Track, ReplayGain::Album]
-                    .into_iter()
-                    .map(|m| MenuItem { checked: Some(self.settings.replaygain == m), ..MenuItem::new(replaygain_name(m), "", Action::SetReplayGain(m)) })
-                    .collect();
-                self.menu = Some(OpenMenu::new(items, menu_at.unwrap_or(Anchor::Click { col: 2, row: 2 })));
-            }
-            Action::SetReplayGain(m) => {
-                self.settings.replaygain = m;
-                self.engine.set_replaygain(m);
-                self.settings.save();
-                self.say(match m {
-                    ReplayGain::Off => "ReplayGain off: songs play as they are",
-                    ReplayGain::Track => "ReplayGain: every song at the same loudness",
-                    ReplayGain::Album => "ReplayGain: every album at the same loudness",
-                });
-            }
-            Action::EqPreset(i) => self.eq_preset(i),
+            Action::CrossfadeMenu => self.show_crossfade_menu(at),
+            Action::SetCrossfade(seconds) => self.set_crossfade(seconds),
+            Action::ReplayGainMenu => self.show_replaygain_menu(at),
+            Action::SetReplayGain(mode) => self.set_replaygain(mode),
+            Action::EqPreset(id) => self.eq_preset(id),
             Action::EqSavePreset => self.eq_save_preset(),
-            Action::EqMyPresetMenu(id) => {
-                let at = self.menu.as_ref().map_or(Anchor::At { x: self.eq_preset_x, y: self.eq_rect.y }, |m| m.anchor);
-                self.my_preset_menu(id, at);
-            }
+            Action::EqMyPresetMenu(id) => self.my_preset_menu(id, Anchor::At { x: self.drawn.eq_preset_x, y: self.drawn.eq.y }),
             Action::EqRenamePreset(id) => self.eq_rename_preset(id),
-            Action::EqDeletePreset(id) => {
-                self.menu = None;
-                self.eq_delete_preset(id);
-            }
-            Action::SetFlipped(f) => {
-                self.settings.flipped = f;
-                self.settings.save();
-            }
-            Action::ToggleCompact => {
-                self.settings.compact = !self.settings.compact;
-                self.settings.save();
-            }
+            Action::EqDeletePreset(id) => self.eq_delete_preset(id),
+            Action::SetFlipped(flipped) => self.change(|s| s.flipped = flipped),
+            Action::ToggleCompact => self.change(|s| s.compact = !s.compact),
             Action::ToggleVisual(visual) => self.toggle_visual(visual),
             Action::ToggleHidden => {
-                self.settings.show_hidden = !self.settings.show_hidden;
-                self.settings.save();
+                self.change(|s| s.show_hidden = !s.show_hidden);
                 self.refresh();
             }
-            Action::PlaySelection | Action::ShuffleSelection if self.queue_view.is_none() && self.tick_count() > 0 => {
-                self.play_ticked(action == Action::ShuffleSelection);
-            }
-            Action::PlaySelection | Action::ShuffleSelection => {
-                if self.queue_view.is_some() {
-                    if action == Action::ShuffleSelection {
-                        self.shuffle_queue();
-                    } else {
-                        self.queue_play();
-                    }
-                } else if self.library.is_some() {
-                    self.play_library(action == Action::ShuffleSelection);
-                } else if self.playlists.is_some() {
-                    self.play_playlist(action == Action::ShuffleSelection);
-                } else if let Some((e, col)) = self.selection_or_current() {
-                    self.play_entry(&e, col, action == Action::ShuffleSelection);
-                }
-            }
+            Action::PlaySelection => self.play_ticked_or_here(false),
+            Action::ShuffleSelection => self.play_ticked_or_here(true),
             Action::OpenSelection => self.enter_selected(),
-            Action::TogglePinSelection => {
-                if let Some(e) = self.selected_entry().cloned() {
-                    let target = if e.kind == Kind::Folder { e.path } else { self.current_dir() };
-                    self.toggle_pin(target);
-                }
-            }
+            Action::TogglePinSelection => self.toggle_pin_here(),
             Action::Help => self.overlay = Some(Overlay::Help),
             Action::About => self.overlay = Some(Overlay::About),
         }

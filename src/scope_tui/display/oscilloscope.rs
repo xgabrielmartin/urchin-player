@@ -1,8 +1,5 @@
 use crossterm::event::{Event, KeyCode, KeyModifiers};
-use ratatui::{
-	style::Style,
-	widgets::{Axis, GraphType},
-};
+use ratatui::widgets::GraphType;
 
 use crate::scope_tui::SampleTape;
 
@@ -37,12 +34,11 @@ impl DisplayMode for Oscilloscope {
 		}
 	}
 
-	fn axis(&'_ self, cfg: &GraphConfig, dimension: Dimension) -> Axis<'_> {
-		let bounds = match dimension {
+	fn bounds(&self, cfg: &GraphConfig, dimension: Dimension) -> [f64; 2] {
+		match dimension {
 			Dimension::X => [0.0, cfg.samples as f64],
 			Dimension::Y => [-cfg.scale, cfg.scale],
-		};
-		Axis::default().style(Style::default().fg(cfg.axis_color)).bounds(bounds)
+		}
 	}
 
 	fn references(&self, cfg: &GraphConfig) -> Vec<DataSet> {

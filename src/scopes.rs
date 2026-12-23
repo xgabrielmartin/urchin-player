@@ -1,6 +1,11 @@
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
+use crate::scope_tui::display::oscilloscope::Oscilloscope;
+use crate::scope_tui::display::spectroscope::Spectroscope;
+use crate::scope_tui::display::vectorscope::Vectorscope;
+use crate::scope_tui::display::{Dimension, DisplayMode, GraphConfig, update_value_f, update_value_i};
+use crate::scope_tui::music::Note;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -8,19 +13,14 @@ use ratatui::style::{Color, Style};
 use ratatui::symbols::Marker;
 use ratatui::widgets::{Chart, Dataset, Widget};
 use realfft::{RealFftPlanner, RealToComplex};
-use crate::scope_tui::display::oscilloscope::Oscilloscope;
-use crate::scope_tui::display::spectroscope::Spectroscope;
-use crate::scope_tui::display::vectorscope::Vectorscope;
-use crate::scope_tui::display::{update_value_f, update_value_i, Dimension, DisplayMode, GraphConfig};
-use crate::scope_tui::music::Note;
 
+use crate::picture::Feed;
 use crate::spectrum::Tap;
 use crate::theme::ScopeColors;
 
 const CHUNK: u32 = 512;
 const CHUNKS: u32 = 4;
 const BUFFER: u32 = 2048;
-const STALE: Duration = Duration::from_millis(200);
 
 const NOTE_EVERY: f32 = 0.25;
 const NOTE_FFT: usize = 8192;
@@ -92,18 +92,11 @@ pub struct Scopes {
     theme: Option<usize>,
     colors: Option<ScopeColors>,
     last: Option<Instant>,
-    last_written: usize,
-    quiet_since: Option<Instant>,
+    feed: Feed,
 }
 
 impl Default for Scopes {
     fn default() -> Self {
-        Scopes::new()
-    }
-}
-
-impl Scopes {
-    pub fn new() -> Scopes {
         let graph = GraphConfig {
             pause: false,
             samples: CHUNK * CHUNKS,
@@ -139,11 +132,12 @@ impl Scopes {
             theme: None,
             colors: None,
             last: None,
-            last_written: 0,
-            quiet_since: None,
+            feed: Feed::default(),
         }
     }
+}
 
+impl Scopes {
     pub fn use_theme(&mut self, key: usize, colors: impl FnOnce() -> ScopeColors) {
         if self.theme != Some(key) {
             let c = colors();
@@ -156,7 +150,7 @@ impl Scopes {
     }
 
     pub fn is_active(&self, tap: &Tap) -> bool {
-        tap.written() != self.last_written || self.channels.iter().flatten().any(|&s| s != 0.0)
+        self.feed.is_news(tap.written()) || self.channels.iter().flatten().any(|&s| s != 0.0)
     }
 
     pub fn update(&mut self, tap: &Tap, frozen: bool, now: Instant) {
@@ -164,23 +158,17 @@ impl Scopes {
         self.graph.sampling_rate = rate;
         self.spectroscope.sampling_rate = rate;
         self.graph.pause = frozen;
-        let written = tap.written();
-        if written != self.last_written {
-            self.quiet_since = None;
-        } else if self.quiet_since.is_none() {
-            self.quiet_since = Some(now);
-        }
         let dt = self.last.map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32().min(0.25));
         self.last = Some(now);
         if frozen {
-            self.quiet_since = None;
+            self.feed.hold();
             return;
         }
-        self.last_written = written;
-        let stale = written == 0 || self.quiet_since.is_some_and(|t| now.saturating_duration_since(t) >= STALE);
-        if stale {
-            self.left.iter_mut().chain(self.right.iter_mut()).for_each(|s| *s = 0.0);
-            self.note_in.iter_mut().flatten().for_each(|s| *s = 0.0);
+        let written = tap.written();
+        if self.feed.is_stale(written, now) {
+            for samples in [&mut self.left, &mut self.right].into_iter().chain(&mut self.note_in) {
+                samples.fill(0.0);
+            }
         } else {
             let end = match &self.tuned {
                 Some((_, freq)) => {
@@ -243,10 +231,9 @@ impl Scopes {
             _ => out = Key::Ignored,
         }
         let mode_key = match mode {
-            Mode::Oscilloscope => matches!(
-                key.code,
-                KeyCode::PageUp | KeyCode::PageDown | KeyCode::Esc | KeyCode::Char('t' | 'e' | 'p' | '=' | '-' | '+' | '_')
-            ),
+            Mode::Oscilloscope => {
+                matches!(key.code, KeyCode::PageUp | KeyCode::PageDown | KeyCode::Esc | KeyCode::Char('t' | 'e' | 'p' | '=' | '-' | '+' | '_'))
+            }
             Mode::Vectorscope => matches!(key.code, KeyCode::Char('g')),
             Mode::Spectroscope => matches!(key.code, KeyCode::PageUp | KeyCode::PageDown | KeyCode::Char('w' | 'l' | 'p')),
         };
@@ -307,6 +294,8 @@ impl Scopes {
         self.channels = channels;
 
         let display = self.display(mode);
+        let bounds = display.bounds(&graph, Dimension::X);
+        datasets.iter_mut().for_each(|d| d.thin(bounds, area.width));
         Chart::new(datasets.iter().map(Dataset::from).collect())
             .style(ground)
             .x_axis(display.axis(&graph, Dimension::X))
@@ -348,6 +337,7 @@ fn dominant(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn feed(tap: &Tap, secs: f32, f: impl Fn(f32) -> (f32, f32)) {
         let mut w = tap.writer();
@@ -360,7 +350,7 @@ mod tests {
     fn run(f: impl Fn(f32) -> (f32, f32)) -> Scopes {
         let tap = Tap::new();
         tap.set_rate(48_000);
-        let mut s = Scopes::new();
+        let mut s = Scopes::default();
         let t0 = Instant::now();
         for i in 0..40 {
             feed(&tap, 0.033, |t| f(t + i as f32 * 0.033));
@@ -398,7 +388,7 @@ mod tests {
     fn tuning_holds_a_note_still() {
         let tap = Tap::new();
         tap.set_rate(48_000);
-        let mut s = Scopes::new();
+        let mut s = Scopes::default();
         let t0 = Instant::now();
         let mut at = 0usize;
         let mut step = |s: &mut Scopes, i: u64| {
@@ -449,10 +439,7 @@ mod tests {
             for y in 0..area.height {
                 let cells: Vec<_> = (0..area.width).map(|x| &buf[(x, y)]).collect();
                 let text: String = cells.iter().map(|c| c.symbol()).collect();
-                assert!(
-                    text.chars().all(|ch| ch == ' ' || ('\u{2800}'..='\u{28FF}').contains(&ch)),
-                    "{mode:?} row {y}: {text:?}"
-                );
+                assert!(text.chars().all(|ch| ch == ' ' || ('\u{2800}'..='\u{28FF}').contains(&ch)), "{mode:?} row {y}: {text:?}");
                 assert!(cells.iter().all(|c| c.bg == COLORS.ground), "{mode:?} row {y}");
                 trace_rows += usize::from(cells.iter().any(|c| c.fg == COLORS.left || c.fg == COLORS.right));
                 axis_rows += usize::from(cells.iter().any(|c| c.fg == COLORS.axis));
@@ -471,7 +458,7 @@ mod tests {
 
     #[test]
     fn h_is_not_a_scope_key() {
-        let mut s = Scopes::new();
+        let mut s = Scopes::default();
         let h = KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE);
         for mode in [Mode::Oscilloscope, Mode::Vectorscope, Mode::Spectroscope] {
             assert_eq!(s.key(mode, h), Key::Ignored, "{mode:?}");

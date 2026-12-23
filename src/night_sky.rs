@@ -1,5 +1,5 @@
-use crate::bokeh::hash01;
 use crate::galaxy::{HEAD, TRAIL_GLYPHS};
+use crate::picture::hash01;
 
 const FIRST_AT: f32 = 2.0;
 pub const EVERY: f32 = 5.0;

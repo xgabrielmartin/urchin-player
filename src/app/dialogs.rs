@@ -1,11 +1,93 @@
-use super::*;
+use std::path::{Path, PathBuf};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+use super::{Action, Anchor, App, MenuItem, OpenButton, OpenMenu, Target, View, file_items, plural_songs, short_name};
+use crate::fsx::{self, Entry, Kind};
+use crate::playlists;
+use crate::scroll;
+use crate::search::Search;
+use crate::theme::THEMES;
+
+pub struct ThemePicker {
+    pub filter: String,
+    pub list: Vec<usize>,
+    pub selected: usize,
+    pub offset: usize,
+    pub original: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum OpenMode {
+    Open,
+    MusicFolder,
+    ImportPlaylists,
+}
+
+pub struct Place {
+    pub label: String,
+    pub path: PathBuf,
+    pub available: bool,
+}
+
+impl Place {
+    pub(super) fn new(label: String, path: PathBuf) -> Place {
+        let available = path.is_dir();
+        Place { label, path, available }
+    }
+}
+
+pub struct OpenDialog {
+    pub mode: OpenMode,
+    pub path: String,
+    pub dir: PathBuf,
+    pub entries: Vec<Entry>,
+    pub selected: usize,
+    pub offset: usize,
+    pub places: Vec<Place>,
+    pub editing_path: bool,
+    pub checked: Vec<PathBuf>,
+}
+
+pub enum Overlay {
+    Theme(ThemePicker),
+    Open(OpenDialog),
+    Help,
+    About,
+    Equalizer,
+    PlaylistName(String, NameFor),
+    Search(Search),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NameFor {
+    New,
+    Rename(PathBuf),
+    Queue,
+    EqPreset,
+    EqRename(u8),
+}
+
+impl NameFor {
+    pub fn is_eq(&self) -> bool {
+        matches!(self, NameFor::EqPreset | NameFor::EqRename(_))
+    }
+}
+
+pub(super) fn load_dialog_dir(d: &mut OpenDialog, dir: &Path, show_hidden: bool) {
+    d.dir = dir.to_path_buf();
+    d.entries = if d.mode == OpenMode::ImportPlaylists { fsx::list_playlists(dir, show_hidden) } else { fsx::subfolders(dir, show_hidden) };
+    d.selected = 0;
+    d.offset = 0;
+    d.path = fsx::contract_tilde(&dir.to_string_lossy());
+}
 
 impl App {
     pub(super) fn show_theme_picker(&mut self) {
         let list: Vec<usize> = (0..THEMES.len()).collect();
         let selected = self.theme;
         let mut p = ThemePicker { filter: String::new(), list, selected, offset: 0, original: self.theme };
-        p.offset = selected.saturating_sub(self.list_height / 2);
+        p.offset = selected.saturating_sub(self.drawn.list_height / 2);
         self.overlay = Some(Overlay::Theme(p));
     }
 
@@ -20,26 +102,21 @@ impl App {
     }
 
     pub(super) fn theme_select(&mut self, row: usize) {
-        let h = self.list_height.max(1);
         if let Some(Overlay::Theme(p)) = self.overlay.as_mut() {
             if p.list.is_empty() {
                 return;
             }
             p.selected = row.min(p.list.len() - 1);
-            if p.selected < p.offset {
-                p.offset = p.selected;
-            } else if p.selected >= p.offset + h {
-                p.offset = p.selected + 1 - h;
-            }
+            p.offset = scroll::to_show(p.selected, p.offset, self.drawn.list_height);
         }
         self.theme_preview();
     }
 
     pub(super) fn theme_preview(&mut self) {
-        if let Some(Overlay::Theme(p)) = &self.overlay {
-            if let Some(&i) = p.list.get(p.selected) {
-                self.theme = i;
-            }
+        if let Some(Overlay::Theme(p)) = &self.overlay
+            && let Some(&i) = p.list.get(p.selected)
+        {
+            self.theme = i;
         }
     }
 
@@ -57,10 +134,10 @@ impl App {
 
     pub(super) fn show_search(&mut self) {
         self.key_focus = None;
-        let tags = self.library.as_ref().and_then(|v| v.index().map(|ix| (v.root().to_path_buf(), ix.clone())));
+        let tags = self.view.library().and_then(|v| v.index().map(|ix| (v.root().to_path_buf(), ix.clone())));
         self.overlay = Some(Overlay::Search(match tags {
             Some((root, ix)) => Search::from_library(root, &ix),
-            None => Search::open(self.root.clone()),
+            None => Search::open(self.folders.root.clone()),
         }));
     }
 
@@ -72,14 +149,14 @@ impl App {
     }
 
     pub(super) fn search_select(&mut self, row: usize) {
-        let h = self.list_height;
+        let h = self.drawn.list_height;
         if let Some(s) = self.search_mut() {
             s.select(row, h);
         }
     }
 
     pub(super) fn search_step(&mut self, delta: isize) {
-        let h = self.list_height;
+        let h = self.drawn.list_height;
         if let Some(s) = self.search_mut() {
             s.step(delta, h);
         }
@@ -87,7 +164,7 @@ impl App {
 
     pub(super) fn search_key(&mut self, k: KeyEvent) {
         const FAR: isize = 1 << 30;
-        let h = self.list_height.max(1) as isize;
+        let h = self.drawn.list_height.max(1) as isize;
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let alt = k.modifiers.contains(KeyModifiers::ALT);
         match k.code {
@@ -126,19 +203,23 @@ impl App {
         let ticked = self.ticked_menu();
         let Some(Overlay::Search(s)) = &self.overlay else { return };
         let Some(song) = s.highlighted() else { return };
-        let items = if let Some(items) = ticked { items } else { vec![
-            MenuItem::new("Play", "Enter", Action::SearchPlay),
-            MenuItem::new("Play Next", "", Action::SearchPlayNext),
-            MenuItem::new("Add to Queue", "", Action::SearchAddToQueue),
-            MenuItem::new("Add to Playlist", "›", Action::AddToPlaylistMenu(song.path.clone())),
-            MenuItem::new("Show in Folder", "", Action::SearchShow),
-            file_items(&song.path)[0].clone(),
-            file_items(&song.path)[1].clone(),
-        ] };
+        let items = if let Some(items) = ticked {
+            items
+        } else {
+            vec![
+                MenuItem::new("Play", "Enter", Action::SearchPlay),
+                MenuItem::new("Play Next", "", Action::SearchPlayNext),
+                MenuItem::new("Add to Queue", "", Action::SearchAddToQueue),
+                MenuItem::new("Add to Playlist", "›", Action::AddToPlaylistMenu(song.path.clone())),
+                MenuItem::new("Show in Folder", "", Action::SearchShow),
+                file_items(&song.path)[0].clone(),
+                file_items(&song.path)[1].clone(),
+            ]
+        };
         let row = Target::SearchRow(s.selected);
         let (anchor, hover) = match at {
             Some(anchor) => (anchor, None),
-            None => (self.row_anchor(row), Some(0)),
+            None => (self.row_anchor(&row), Some(0)),
         };
         self.menu = Some(OpenMenu { hover, ..OpenMenu::new(items, anchor) });
     }
@@ -151,7 +232,7 @@ impl App {
             return;
         };
         self.overlay = None;
-        self.solo_for = None;
+        self.solo.after = None;
         self.follow = None;
         self.engine.play(songs, from);
     }
@@ -161,50 +242,42 @@ impl App {
         let ticked = s.ticked_paths();
         if !ticked.is_empty() {
             let name = fsx::title_from_path(&ticked[0]);
-            self.enqueue_paths(ticked, name, next);
+            self.enqueue_paths(ticked, &name, next);
             return;
         }
         let Some(song) = s.highlighted() else { return };
         let (path, name) = (song.path.clone(), song.title().into_owned());
-        self.enqueue_paths(vec![path], name, next);
+        self.enqueue_paths(vec![path], &name, next);
     }
 
     pub(super) fn search_show(&mut self) {
         let Some(Overlay::Search(s)) = &self.overlay else { return };
         let Some(song) = s.highlighted().map(|x| x.path.clone()) else { return };
         self.overlay = None;
-        self.show_in_folder(song);
+        self.show_in_folder(&song);
     }
 
-    pub(super) fn show_in_folder(&mut self, song: PathBuf) {
+    pub(super) fn show_in_folder(&mut self, song: &Path) {
         let Some(folder) = song.parent().map(Path::to_path_buf) else { return };
-        self.playlists = None;
-        self.queue_view = None;
-        self.library = None;
-        self.solo = false;
+        self.view = View::Folders;
+        self.solo.on = false;
         self.key_focus = None;
-        self.back.push(self.current_dir());
-        self.forward.clear();
+        self.folders.back.push(self.current_dir());
+        self.folders.forward.clear();
         self.navigate_to(&folder);
-        if let Some(i) = self.levels[self.focus].entries.iter().position(|e| e.path == song) {
-            self.select(self.focus, i);
+        if let Some(i) = self.folders.levels[self.folders.focus].entries.iter().position(|e| e.path == song) {
+            self.select(self.folders.focus, i);
         }
     }
 
     pub(super) fn show_open(&mut self, mode: OpenMode) {
-        let start = if mode == OpenMode::MusicFolder { self.root.clone() } else { self.current_dir() };
-        let mut places: Vec<(String, PathBuf)> = Vec::new();
-        for p in &self.settings.pinned {
-            places.push((format!("☆ {}", short_name(p)), p.clone()));
-        }
-        for p in self.settings.recent.iter().take(8) {
-            places.push((format!("⟲ {}", short_name(p)), p.clone()));
-        }
-        places.push(("⌂ Home".into(), fsx::home()));
-        places.push(("♪ Music".into(), fsx::default_music_dir()));
-        for d in fsx::drives() {
-            places.push((format!("⏏ {}", short_name(&d)), d));
-        }
+        let start = if mode == OpenMode::MusicFolder { self.folders.root.clone() } else { self.current_dir() };
+        let named = |mark: char| move |p: PathBuf| Place::new(format!("{mark} {}", short_name(&p)), p);
+        let mut places: Vec<Place> = self.settings.pinned.iter().cloned().map(named('☆')).collect();
+        places.extend(self.settings.recent.iter().take(8).cloned().map(named('⟲')));
+        places.push(Place::new("⌂ Home".into(), fsx::home()));
+        places.push(Place::new("♪ Music".into(), fsx::default_music_dir()));
+        places.extend(fsx::drives().into_iter().map(named('⏏')));
         let mut d = OpenDialog {
             mode,
             path: String::new(),
@@ -220,25 +293,19 @@ impl App {
         self.overlay = Some(Overlay::Open(d));
     }
 
-    pub(super) fn open_dialog_go(&mut self, dir: PathBuf) {
+    pub(super) fn open_dialog_go(&mut self, dir: &Path) {
         let show_hidden = self.settings.show_hidden;
-        if let Some(Overlay::Open(d)) = self.overlay.as_mut() {
-            if dir.is_dir() {
-                load_dialog_dir(d, &dir, show_hidden);
-            }
+        if let Some(Overlay::Open(d)) = self.overlay.as_mut()
+            && dir.is_dir()
+        {
+            load_dialog_dir(d, dir, show_hidden);
         }
     }
 
     pub(super) fn open_dialog_select(&mut self, row: usize) {
-        let h = self.list_height.max(1);
         if let Some(Overlay::Open(d)) = self.overlay.as_mut() {
-            let len = d.entries.len() + 1;
-            d.selected = row.min(len.saturating_sub(1));
-            if d.selected < d.offset {
-                d.offset = d.selected;
-            } else if d.selected >= d.offset + h {
-                d.offset = d.selected + 1 - h;
-            }
+            d.selected = row.min(d.entries.len());
+            d.offset = scroll::to_show(d.selected, d.offset, self.drawn.list_height);
         }
     }
 
@@ -246,7 +313,7 @@ impl App {
         let target = match &self.overlay {
             Some(Overlay::Open(d)) => {
                 if d.selected == 0 {
-                    d.dir.parent().map(|p| p.to_path_buf())
+                    d.dir.parent().map(Path::to_path_buf)
                 } else {
                     d.entries.get(d.selected - 1).map(|e| e.path.clone())
                 }
@@ -254,7 +321,7 @@ impl App {
             _ => None,
         };
         if let Some(t) = target {
-            self.open_dialog_go(t);
+            self.open_dialog_go(&t);
         }
     }
 
@@ -278,20 +345,20 @@ impl App {
         let Some(Overlay::Open(d)) = &self.overlay else { return };
         if !d.checked.is_empty() {
             let files = d.checked.clone();
-            self.import_playlists(files);
+            self.import_playlists(&files);
             return;
         }
         match d.selected.checked_sub(1).and_then(|k| d.entries.get(k)).cloned() {
-            Some(e) if e.kind == Kind::Track => self.import_playlists(vec![e.path]),
+            Some(e) if e.kind == Kind::Track => self.import_playlists(&[e.path]),
             _ => self.open_dialog_enter(),
         }
     }
 
-    pub(super) fn import_playlists(&mut self, files: Vec<PathBuf>) {
+    pub(super) fn import_playlists(&mut self, files: &[PathBuf]) {
         let library = playlists::dir();
         let mut done = Vec::new();
         let mut failed = Vec::new();
-        for f in &files {
+        for f in files {
             match playlists::import_into(f, &library) {
                 Ok(i) => done.push(i),
                 Err(e) => failed.push(format!("{}: {e}", short_name(f))),
@@ -316,8 +383,7 @@ impl App {
         if !failed.is_empty() {
             msg.push_str(&format!(" · couldn't import {}", failed.join("; ")));
         }
-        let select = first.path.clone();
-        self.open_playlists(Some(select));
+        self.open_playlists(Some(&first.path));
         self.say(msg);
     }
 
@@ -325,7 +391,7 @@ impl App {
         let Some(Overlay::PlaylistName(name, what)) = &self.overlay else { return };
         if what.is_eq() {
             let (name, what) = (name.clone(), what.clone());
-            return self.submit_preset_name(name, what);
+            return self.submit_preset_name(&name, &what);
         }
         if name.trim().is_empty() {
             self.say("type a name for the playlist");
@@ -348,7 +414,7 @@ impl App {
                 Ok(path) => {
                     self.overlay = None;
                     let made = playlists::name_of(&path);
-                    self.open_playlists(Some(path));
+                    self.open_playlists(Some(&path));
                     self.say(format!("made playlist {made}"));
                 }
                 Err(e) => self.say(format!("couldn't make the playlist: {e}")),
@@ -358,7 +424,7 @@ impl App {
                 Ok(path) => {
                     self.overlay = None;
                     let now = playlists::name_of(&path);
-                    self.open_playlists(Some(path));
+                    self.open_playlists(Some(&path));
                     self.say(format!("renamed {} to {now}", playlists::name_of(&old)));
                 }
                 Err(e) => self.say(format!("couldn't rename: {e}")),
@@ -387,14 +453,9 @@ impl App {
             OpenButton::Play | OpenButton::Shuffle => {
                 self.overlay = None;
                 self.open_folder(&chosen);
-                let e = Entry {
-                    name: short_name(&chosen),
-                    path: chosen,
-                    kind: Kind::Folder,
-                };
-                self.play_entry(&e, self.focus, b == OpenButton::Shuffle);
+                let e = Entry { name: short_name(&chosen), path: chosen, kind: Kind::Folder };
+                self.play_entry(&e, self.folders.focus, b == OpenButton::Shuffle);
             }
         }
     }
-
 }

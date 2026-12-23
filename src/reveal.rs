@@ -4,7 +4,7 @@ use std::process::{Command, Stdio};
 #[derive(Debug, PartialEq, Eq)]
 pub enum Shown {
     Selected,
-    #[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
+    #[cfg_attr(any(target_os = "macos", windows), expect(dead_code))]
     Folder,
     NoDesktop,
     Failed,
@@ -74,17 +74,14 @@ fn opener() -> Option<Command> {
     }
 }
 
+#[cfg(not(windows))]
 fn ran(cmd: &mut Command) -> bool {
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
 }
 
 #[cfg(target_os = "macos")]
 fn show_macos(path: &Path) -> Shown {
-    if ran(Command::new("open").arg("-R").arg(path)) {
-        Shown::Selected
-    } else {
-        Shown::Failed
-    }
+    if ran(Command::new("open").arg("-R").arg(path)) { Shown::Selected } else { Shown::Failed }
 }
 
 #[cfg(windows)]
@@ -116,11 +113,7 @@ fn show_freedesktop(path: &Path) -> Shown {
     if show_items(path).is_ok() {
         return Shown::Selected;
     }
-    if ran(Command::new("xdg-open").arg(folder)) {
-        Shown::Folder
-    } else {
-        Shown::Failed
-    }
+    if ran(Command::new("xdg-open").arg(folder)) { Shown::Folder } else { Shown::Failed }
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
@@ -128,25 +121,18 @@ fn show_items(path: &Path) -> zbus::Result<()> {
     let uris = vec![file_uri(path)];
     zbus::block_on(async {
         let bus = zbus::Connection::session().await?;
-        bus.call_method(
-            Some("org.freedesktop.FileManager1"),
-            "/org/freedesktop/FileManager1",
-            Some("org.freedesktop.FileManager1"),
-            "ShowItems",
-            &(uris, ""),
-        )
-        .await?;
+        bus.call_method(Some("org.freedesktop.FileManager1"), "/org/freedesktop/FileManager1", Some("org.freedesktop.FileManager1"), "ShowItems", &(uris, ""))
+            .await?;
         Ok(())
     })
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
 fn in_wsl() -> bool {
-    std::env::var_os("WSL_DISTRO_NAME").is_some()
-        || std::fs::read_to_string("/proc/sys/kernel/osrelease").is_ok_and(|s| s.to_lowercase().contains("microsoft"))
+    std::env::var_os("WSL_DISTRO_NAME").is_some() || std::fs::read_to_string("/proc/sys/kernel/osrelease").is_ok_and(|s| s.to_lowercase().contains("microsoft"))
 }
 
-#[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
+#[cfg(any(test, not(any(target_os = "macos", windows))))]
 pub fn file_uri(path: &Path) -> String {
     #[cfg(unix)]
     let bytes = {
@@ -192,10 +178,13 @@ fn base64(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(any(target_os = "macos", windows)))]
+    use crate::tests::{clear_env, set_env};
 
     #[test]
     fn base64_is_right() {
-        for (plain, encoded) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foob", "Zm9vYg=="), ("fooba", "Zm9vYmE="), ("foobar", "Zm9vYmFy")] {
+        for (plain, encoded) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foob", "Zm9vYg=="), ("fooba", "Zm9vYmE="), ("foobar", "Zm9vYmFy")]
+        {
             assert_eq!(base64(plain.as_bytes()), encoded);
         }
         assert_eq!(clipboard_escape("hi"), "\x1b]52;c;aGk=\x07");
@@ -214,20 +203,20 @@ mod tests {
         let keep: Vec<(&str, Option<std::ffi::OsString>)> =
             ["SSH_CONNECTION", "SSH_TTY", "DISPLAY", "WAYLAND_DISPLAY", "WSL_DISTRO_NAME"].iter().map(|k| (*k, std::env::var_os(k))).collect();
         let path = Path::new("/Music/a.flac");
-        std::env::set_var("SSH_CONNECTION", "10.0.0.2 51000 10.0.0.3 22");
+        set_env("SSH_CONNECTION", "10.0.0.2 51000 10.0.0.3 22");
         assert_eq!(show(path), Shown::NoDesktop);
-        std::env::remove_var("SSH_CONNECTION");
-        std::env::remove_var("SSH_TTY");
-        std::env::remove_var("DISPLAY");
-        std::env::remove_var("WAYLAND_DISPLAY");
-        std::env::remove_var("WSL_DISTRO_NAME");
+        clear_env("SSH_CONNECTION");
+        clear_env("SSH_TTY");
+        clear_env("DISPLAY");
+        clear_env("WAYLAND_DISPLAY");
+        clear_env("WSL_DISTRO_NAME");
         if !in_wsl() {
             assert_eq!(show(path), Shown::NoDesktop);
         }
         for (k, v) in keep {
             match v {
-                Some(v) => std::env::set_var(k, v),
-                None => std::env::remove_var(k),
+                Some(v) => set_env(k, v),
+                None => clear_env(k),
             }
         }
     }
@@ -239,21 +228,15 @@ mod tests {
         use std::io::{BufRead, BufReader};
         use std::sync::{Arc, Mutex};
         let _g = crate::tests::serial();
-        let mut daemon = Command::new("dbus-daemon")
-            .args(["--session", "--nofork", "--print-address"])
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("dbus-daemon");
+        let mut daemon = Command::new("dbus-daemon").args(["--session", "--nofork", "--print-address"]).stdout(Stdio::piped()).spawn().expect("dbus-daemon");
         let mut address = String::new();
         BufReader::new(daemon.stdout.take().unwrap()).read_line(&mut address).unwrap();
-        let keep: Vec<(&str, Option<std::ffi::OsString>)> = ["DBUS_SESSION_BUS_ADDRESS", "DISPLAY", "SSH_CONNECTION", "SSH_TTY"]
-            .iter()
-            .map(|k| (*k, std::env::var_os(k)))
-            .collect();
-        std::env::set_var("DBUS_SESSION_BUS_ADDRESS", address.trim());
-        std::env::set_var("DISPLAY", ":0");
-        std::env::remove_var("SSH_CONNECTION");
-        std::env::remove_var("SSH_TTY");
+        let keep: Vec<(&str, Option<std::ffi::OsString>)> =
+            ["DBUS_SESSION_BUS_ADDRESS", "DISPLAY", "SSH_CONNECTION", "SSH_TTY"].iter().map(|k| (*k, std::env::var_os(k))).collect();
+        set_env("DBUS_SESSION_BUS_ADDRESS", address.trim());
+        set_env("DISPLAY", ":0");
+        clear_env("SSH_CONNECTION");
+        clear_env("SSH_TTY");
 
         struct FakeFiles(Arc<Mutex<Vec<String>>>);
         #[zbus::interface(name = "org.freedesktop.FileManager1")]
@@ -285,8 +268,8 @@ mod tests {
 
         for (k, v) in keep {
             match v {
-                Some(v) => std::env::set_var(k, v),
-                None => std::env::remove_var(k),
+                Some(v) => set_env(k, v),
+                None => clear_env(k),
             }
         }
         let _ = daemon.kill();

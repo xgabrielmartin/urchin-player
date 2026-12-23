@@ -165,8 +165,8 @@ In beta:
 - [Symphonia](https://github.com/pdeljanov/Symphonia): decoding
 - [rubato](https://github.com/HEnquist/rubato): resampling
 - [cpal](https://github.com/RustAudio/cpal): audio output (CoreAudio, WASAPI, ALSA)
-- [souvlaki](https://github.com/Sinono3/souvlaki): media keys and Now Playing (macOS, MPRIS on Linux)
-- [zbus](https://github.com/dbus2/zbus): D-Bus (Show in File Manager on Linux)
+- [souvlaki](https://github.com/Sinono3/souvlaki): media keys and Now Playing (macOS)
+- [zbus](https://github.com/dbus2/zbus): D-Bus (media keys and Show in File Manager on Linux)
 - [scope-tui](https://github.com/alemidev/scope-tui): Oscilloscope, Spectroscope, Vectorscope
 - [iTerm2-Color-Schemes](https://iterm2colorschemes.com): themes
 - [dirs](https://github.com/dirs-dev/dirs-rs): config and data folders

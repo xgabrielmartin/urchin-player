@@ -1,5 +1,9 @@
 use super::*;
+use crate::audio::renderer::Renderer;
+use crate::audio::{MAX_CROSSFADE, ReplayGain};
+use crate::eq::Store;
 use std::fs;
+use std::sync::Mutex;
 
 const RATE: u32 = 48_000;
 
@@ -35,7 +39,7 @@ struct Rig {
 fn rig(crossfade_s: u32, songs: Vec<PathBuf>) -> Rig {
     let sh = Arc::new(Shared::new(1.0, Arc::new(Mutex::new(Store::default())), false));
     sh.crossfade_ms.store(crossfade_s * 1000, Ordering::Relaxed);
-    let mut p = Player::new(sh.clone(), RATE, None);
+    let mut p = Player::new(sh.clone(), RATE);
     let r = Renderer::new(sh.clone(), p.ring.clone(), 2, RATE);
     p.start(songs, 0);
     Rig { p, r, sh }
@@ -43,7 +47,10 @@ fn rig(crossfade_s: u32, songs: Vec<PathBuf>) -> Rig {
 
 impl Rig {
     fn step(&mut self) -> Option<(Vec<f32>, usize)> {
+        let mut fills = 0;
         while self.p.fill() {
+            fills += 1;
+            assert!(fills < 5_000, "the engine keeps decoding without ever making a sound");
             if self.p.ring.len() as u32 > RATE / 4 {
                 break;
             }
@@ -52,7 +59,7 @@ impl Rig {
         if !self.p.active {
             return None;
         }
-        let index = self.p.audible().map(|m| m.index).unwrap();
+        let index = self.p.audible_index().unwrap();
         let mut buf = vec![0.0f32; 2 * RATE as usize / 100];
         self.r.fill(&mut buf);
         Some((buf.iter().step_by(2).copied().collect(), index))
@@ -142,7 +149,7 @@ fn the_last_song_in_the_queue_ends_in_full_without_fading() {
 }
 
 #[test]
-fn a_song_shorter_than_the_crossfade_is_faded_through_without_losing_time() {
+fn a_song_shorter_than_the_crossfade_is_faded_through_and_gets_half_its_time() {
     let d = dir("short");
     let songs: Vec<PathBuf> = [("a", 0.5, 3.0), ("b", 0.3, 0.5), ("c", 0.1, 3.0)]
         .into_iter()
@@ -154,9 +161,42 @@ fn a_song_shorter_than_the_crossfade_is_faded_through_without_losing_time() {
         .collect();
     let mut rig = rig(1, songs);
     let (out, heard) = rig.play_out();
-    assert_eq!(out.len(), 5 * RATE as usize);
+    assert_eq!(out.len(), 11 * RATE as usize / 2);
+    assert_eq!(heard.iter().position(|&i| i == 1), Some(200), "b comes in as a's last second fades");
+    assert_eq!(heard.iter().position(|&i| i == 2), Some(250), "c waits until half of that second is over");
     assert_eq!(heard.last(), Some(&2));
-    assert!(near(at(&out, 4.5), 0.1));
+    assert!(near(at(&out, 5.0), 0.1));
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn songs_shorter_than_the_crossfade_keep_playing_on_repeat() {
+    let d = dir("repeat_short");
+    let short = |name: &str, secs: f32| {
+        let p = d.join(format!("{name}.wav"));
+        write_level(&p, 0.25, secs);
+        p
+    };
+    let (jingle, just_over, blip) = (short("jingle", 0.5), short("just_over", 2.01), short("blip", 0.05));
+    for (repeat, songs, over) in [
+        (Repeat::One, vec![jingle.clone()], 0.25),
+        (Repeat::One, vec![just_over], 1.01),
+        (Repeat::One, vec![blip.clone()], 0.025),
+        (Repeat::All, vec![jingle, blip], 0.275),
+    ] {
+        let loops_in = songs.len();
+        let mut rig = rig(2, songs);
+        rig.p.repeat = repeat;
+        let mut starts = Vec::new();
+        for _ in 0..500 {
+            let (sound, _) = rig.step().expect("still playing");
+            assert!(sound.iter().any(|&s| s > 0.05), "{repeat:?} {over}: a gap");
+            starts.extend(rig.p.audible().map(|m| m.start));
+        }
+        starts.dedup();
+        let each = 5.0 / starts.len() as f32;
+        assert!((each - over / loops_in as f32).abs() < 0.2 * over, "{repeat:?} {over}: a song every {each} s");
+    }
     let _ = fs::remove_dir_all(&d);
 }
 
@@ -199,7 +239,7 @@ fn seeking_or_skipping_mid_fade_starts_clean() {
     for _ in 0..230 {
         rig.step();
     }
-    assert_eq!(rig.p.audible().unwrap().index, 1, "mid-fade, song 2 is the one playing");
+    assert_eq!(rig.p.audible_index(), Some(1), "mid-fade, song 2 is the one playing");
     rig.p.seek(1.0);
     let (s, i) = rig.step().unwrap();
     assert_eq!(i, 1);

@@ -1,7 +1,7 @@
 [package]
 name = "urchin-player"
-version = "0.1.2"
-edition = "2021"
+version = "0.1.3"
+edition = "2024"
 rust-version = "1.89"
 description = "A cross-platform, folder-first music player for the terminal, built in Rust"
 license = "MIT"
@@ -48,14 +48,29 @@ libc = "0.2"
 souvlaki = "0.9"
 core-foundation = "0.10"
 
-[target.'cfg(target_os = "linux")'.dependencies]
-souvlaki = { version = "0.9", default-features = false, features = ["use_zbus"] }
-
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 zbus = "6"
 
 [build-dependencies]
 pkg-config = "0.3"
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+cloned_instead_of_copied = "warn"
+dbg_macro = "warn"
+explicit_iter_loop = "warn"
+manual_let_else = "warn"
+map_unwrap_or = "warn"
+needless_pass_by_value = "warn"
+print_stderr = "warn"
+print_stdout = "warn"
+redundant_clone = "warn"
+semicolon_if_nothing_returned = "warn"
+todo = "warn"
+uninlined_format_args = "warn"
+unwrap_used = "warn"
 
 [profile.release]
 lto = "thin"

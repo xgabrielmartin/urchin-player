@@ -3,19 +3,15 @@ use std::time::Instant;
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::Color;
 
-use crate::bokeh::{fade_curve, hash01, sticky, Bands, AT_REST, CLASSES, FADE_IN, FADE_OUT, MIN_STEP, PULSE_ATTACK, PULSE_FALL, SILENCE_HOLD, SONG_SHARE, STALE};
+use crate::bands::{Bands, CLASSES, ease_leads, loudest};
+use crate::picture::{AT_REST, Canvas, Fade, Picture, Step, hash01, sticky};
 use crate::spectrum::Tap;
-use crate::theme::{rgb_color, rgb_mix, GalaxyColors, GALAXY_KINDS, GALAXY_STOPS};
+use crate::theme::{GALAXY_KINDS, GALAXY_STOPS, GalaxyColors, galaxy_colors, rgb_color, rgb_mix};
 
 const KINDS: usize = GALAXY_KINDS;
 const LV: usize = 9;
 const LEAD_STEPS: usize = 3;
-const LEADERS: usize = 3;
-const LEAD_MIN: f32 = 0.15;
-const LEAD_RISE: f32 = 20.0;
-const LEAD_FALL: f32 = 8.0;
 
 const SIZE_BANDS: [(usize, usize); 6] = [(7, 9), (6, 8), (4, 6), (3, 5), (2, 3), (0, 2)];
 const TWINKLE: (f32, f32) = (0.12, 1.07);
@@ -148,7 +144,15 @@ fn noise(seed: u64, salt: u64, (cols, rows): (usize, usize), (x, y): (usize, usi
 
 impl Field {
     fn new(cols: usize, rows: usize, seed: u64) -> Field {
-        let mut field = Field { cols, rows, seed, stars: Vec::new(), cloud: Vec::with_capacity(cols * rows), photo: Vec::with_capacity(cols * rows), ring: Vec::with_capacity(cols * rows) };
+        let mut field = Field {
+            cols,
+            rows,
+            seed,
+            stars: Vec::new(),
+            cloud: Vec::with_capacity(cols * rows),
+            photo: Vec::with_capacity(cols * rows),
+            ring: Vec::with_capacity(cols * rows),
+        };
         let aspect = 2.0 * rows as f32 / cols as f32;
         for y in 0..rows {
             for x in 0..cols {
@@ -278,11 +282,7 @@ impl Look {
             }
         }
         let hot = c.stars[3][GALAXY_STOPS - 1];
-        Look {
-            ground: c.ground,
-            ramp,
-            trail: (ramp[6][6], hot),
-        }
+        Look { ground: c.ground, ramp, trail: (ramp[6][6], hot) }
     }
 }
 
@@ -303,25 +303,14 @@ pub struct Galaxy {
     last_meteor: f32,
     treble_before: f32,
     time: f32,
-    last: Option<Instant>,
-    last_written: usize,
-    quiet_since: Option<Instant>,
-    presence: f32,
-    quiet_for: f32,
-    silent: bool,
+    fade: Fade,
     look: Look,
 }
 
 impl Default for Galaxy {
     fn default() -> Self {
-        Galaxy::new()
-    }
-}
-
-impl Galaxy {
-    pub fn new() -> Galaxy {
         Galaxy {
-            bands: Bands::new(),
+            bands: Bands::default(),
             columns: 0,
             rows: 0,
             pulse: [0.0; CLASSES],
@@ -337,91 +326,13 @@ impl Galaxy {
             last_meteor: FIRST_AT - MIN_GAP,
             treble_before: 0.0,
             time: 0.0,
-            last: None,
-            last_written: 0,
-            quiet_since: None,
-            presence: 0.0,
-            quiet_for: SILENCE_HOLD,
-            silent: true,
-            look: Look::new(crate::theme::galaxy_colors()),
+            fade: Fade::default(),
+            look: Look::new(galaxy_colors()),
         }
     }
+}
 
-    pub fn is_active(&self) -> bool {
-        let fading = if self.silent { self.presence > 0.0 } else { true };
-        fading || !self.meteors.is_empty() || self.pulse.iter().any(|&p| p > AT_REST)
-    }
-
-    pub fn hold(&mut self, now: Instant) {
-        self.last = Some(now);
-        self.quiet_since = None;
-    }
-
-    pub fn update(&mut self, tap: &Tap, columns: usize, rows: u16, seed: u64, now: Instant) {
-        (self.columns, self.rows) = (columns.max(1), rows.max(1));
-        let (cols, rows) = (self.columns, self.rows as usize);
-        if self.field.as_ref().is_none_or(|f| (f.cols, f.rows, f.seed) != (cols, rows, seed)) {
-            let field = Field::new(cols, rows, seed);
-            self.steps = vec![0; field.stars.len()];
-            self.flare = vec![0.0; field.stars.len()];
-            self.meteors.clear();
-            self.field = Some(field);
-        }
-        let dt = self.last.map(|t| now.saturating_duration_since(t).as_secs_f32());
-        if dt.is_some_and(|dt| dt < MIN_STEP) {
-            return;
-        }
-        let dt = dt.unwrap_or(0.0).min(0.25);
-        self.last = Some(now);
-
-        let written = tap.written();
-        if written != self.last_written {
-            self.last_written = written;
-            self.quiet_since = None;
-        } else if self.quiet_since.is_none() {
-            self.quiet_since = Some(now);
-        }
-        let stale = written == 0 || self.quiet_since.is_some_and(|t| now.saturating_duration_since(t) >= STALE);
-
-        let quiet = self.bands.update(tap, dt, stale);
-        self.quiet_for = if quiet { (self.quiet_for + dt).min(10.0) } else { 0.0 };
-        self.silent = self.quiet_for >= SILENCE_HOLD;
-        if self.silent {
-            self.presence = (self.presence - dt / FADE_OUT).max(0.0);
-        } else {
-            self.presence = (self.presence + dt / FADE_IN).min(1.0);
-        }
-        let up = 1.0 - (-dt / PULSE_ATTACK).exp();
-        for c in 0..CLASSES {
-            let want = ((1.0 - SONG_SHARE) * self.bands.target[c] + SONG_SHARE * self.bands.loudness).clamp(0.0, 1.0);
-            let p = self.pulse[c];
-            self.pulse[c] = if want > p { p + (want - p) * up } else { want.max(p - PULSE_FALL * dt) };
-        }
-        self.time += dt;
-
-        let shows = fade_curve(self.presence);
-
-        self.move_leaders(dt);
-        self.move_clouds(dt);
-        self.move_meteors(dt, seed);
-        self.move_stars(dt, shows);
-    }
-
-    fn move_leaders(&mut self, dt: f32) {
-        let mut order: Vec<usize> = (0..CLASSES).collect();
-        order.sort_by(|&a, &b| self.pulse[b].total_cmp(&self.pulse[a]));
-        let mut target = [0.0f32; CLASSES];
-        for &c in order.iter().take(LEADERS) {
-            if self.pulse[c] >= LEAD_MIN {
-                target[c] = 1.0;
-            }
-        }
-        for (lead, &want) in self.lead.iter_mut().zip(&target) {
-            let rate = if want > *lead { LEAD_RISE } else { LEAD_FALL };
-            *lead += (want - *lead) * (1.0 - (-dt * rate).exp());
-        }
-    }
-
+impl Galaxy {
     fn move_clouds(&mut self, dt: f32) {
         let top = |a: usize, b: usize| self.pulse[a..b].iter().copied().fold(0.0f32, f32::max);
         let group = [top(0, 4), top(4, 7), top(6, CLASSES), top(5, 9)];
@@ -442,7 +353,7 @@ impl Galaxy {
         let treble = self.pulse[7..].iter().copied().fold(0.0f32, f32::max);
         let rising = treble >= TREBLE_HIT && self.treble_before < TREBLE_HIT;
         self.treble_before = treble;
-        let ready = self.presence >= 0.99 && self.meteors.len() < MAX_LIVE && t - self.last_meteor >= MIN_GAP;
+        let ready = self.fade.presence() >= 0.99 && self.meteors.len() < MAX_LIVE && t - self.last_meteor >= MIN_GAP;
         if ready && (rising || t - self.last_meteor >= MIN_GAP + HIT_WAIT) {
             let n = self.spawned;
             self.spawned += 1;
@@ -459,7 +370,7 @@ impl Galaxy {
                 self.launched += 1;
             }
         }
-        self.meteors.retain(|m| t - m.born <= m.life && self.presence >= 0.5);
+        self.meteors.retain(|m| t - m.born <= m.life && self.fade.presence() >= 0.5);
         let Some(field) = &self.field else { return };
         for f in &mut self.flare {
             *f = (*f - FLARE_FALL * dt).max(0.0);
@@ -498,7 +409,7 @@ impl Galaxy {
         }
     }
 
-    fn move_stars(&mut self, _dt: f32, shows: f32) {
+    fn move_stars(&mut self, shows: f32) {
         let Some(field) = &self.field else { return };
         for (i, s) in field.stars.iter().enumerate() {
             let level = star_level(s, self.time, &self.pulse, &self.lead, self.flare[i]);
@@ -510,34 +421,53 @@ impl Galaxy {
         }
     }
 
-    pub fn paint(&mut self, buf: &mut Buffer, area: Rect) {
-        let area = area.intersection(buf.area);
-        let (look, Some(field)) = (&self.look, &self.field) else { return };
-        if area.is_empty() || area.width as usize != self.columns || area.height != self.rows {
-            return;
+    #[cfg(test)]
+    pub fn presence(&self) -> f32 {
+        self.fade.presence()
+    }
+}
+
+impl Picture for Galaxy {
+    fn is_active(&self) -> bool {
+        !self.fade.is_gone() || !self.meteors.is_empty() || self.pulse.iter().any(|&p| p > AT_REST)
+    }
+
+    fn hold(&mut self, now: Instant) {
+        self.fade.hold(now);
+    }
+
+    fn update(&mut self, tap: &Tap, columns: usize, rows: u16, seed: u64, now: Instant) {
+        (self.columns, self.rows) = (columns.max(1), rows.max(1));
+        let (cols, rows) = (self.columns, self.rows as usize);
+        if self.field.as_ref().is_none_or(|f| (f.cols, f.rows, f.seed) != (cols, rows, seed)) {
+            let field = Field::new(cols, rows, seed);
+            self.steps = vec![0; field.stars.len()];
+            self.flare = vec![0.0; field.stars.len()];
+            self.meteors.clear();
+            self.field = Some(field);
         }
-        let (cols, rows) = (self.columns, area.height as usize);
+        let Some(Step { dt, stale }) = self.fade.step(tap, now) else { return };
+        let quiet = self.bands.update(tap, dt, stale);
+        self.fade.hear(quiet, dt);
+        self.bands.push(&mut self.pulse, dt);
+        self.time += dt;
+
+        ease_leads(&mut self.lead, &loudest(&self.pulse), dt);
+        self.move_clouds(dt);
+        self.move_meteors(dt, seed);
+        self.move_stars(self.fade.shows());
+    }
+
+    fn paint(&mut self, buf: &mut Buffer, area: Rect) {
+        let (look, Some(field)) = (&self.look, &self.field) else { return };
+        let Some(mut canvas) = Canvas::new(buf, area, self.columns, self.rows) else { return };
+        let (cols, rows) = (self.columns, self.rows as usize);
         if (field.cols, field.rows) != (cols, rows) {
             return;
         }
-        let width = buf.area.width as usize;
-        let mut put = |x: usize, y: usize, glyph: char, fg: Color, bg: Color| {
-            let cell = &mut buf.content[(y - buf.area.y as usize) * width + (x - buf.area.x as usize)];
-            cell.reset();
-            if glyph != ' ' {
-                cell.set_char(glyph);
-            }
-            cell.fg = fg;
-            cell.bg = bg;
-        };
-        let shows = fade_curve(self.presence);
-        let ground = rgb_color(look.ground);
+        let shows = self.fade.shows();
         if shows <= 0.0 {
-            for y in 0..rows {
-                for x in 0..cols {
-                    put(area.x as usize + x, area.y as usize + y, ' ', ground, ground);
-                }
-            }
+            canvas.fill(rgb_color(look.ground));
             return;
         }
 
@@ -577,20 +507,16 @@ impl Galaxy {
             for x in 0..cols {
                 let i = y * cols + x;
                 let (glyph, fg) = fgs[i].unwrap_or((' ', bgs[i]));
-                put(area.x as usize + x, area.y as usize + y, glyph, rgb_color(fg), rgb_color(bgs[i]));
+                canvas.put(x, y, glyph, rgb_color(fg), rgb_color(bgs[i]));
             }
         }
-    }
-
-    #[cfg(test)]
-    pub fn presence(&self) -> f32 {
-        self.presence
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::style::Color;
     use std::collections::HashSet;
     use std::time::Duration;
 
@@ -598,7 +524,7 @@ mod tests {
         tap.rate() as f32
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn run_with(
         g: &mut Galaxy,
         tap: &Tap,
@@ -624,7 +550,7 @@ mod tests {
         }
     }
 
-    #[allow(clippy::too_many_arguments, reason = "a test driver")]
+    #[expect(clippy::too_many_arguments)]
     fn run(g: &mut Galaxy, tap: &Tap, size: (usize, u16), seed: u64, start: f32, secs: f32, signal: impl Fn(f32) -> f32, clock: &mut Instant) {
         run_with(g, tap, size, seed, start, secs, signal, clock, |_| {});
     }
@@ -649,7 +575,7 @@ mod tests {
     }
 
     fn playing(size: (usize, u16), seed: u64, secs: f32) -> (Galaxy, Tap, Instant) {
-        let (tap, mut g) = (Tap::new(), Galaxy::new());
+        let (tap, mut g) = (Tap::new(), Galaxy::default());
         let mut clock = Instant::now();
         run(&mut g, &tap, size, seed, 0.0, secs, music, &mut clock);
         (g, tap, clock)
@@ -755,7 +681,10 @@ mod tests {
                 for x in 0..SIZE.0 as u16 {
                     match symbol(&buf, x, y).as_str() {
                         " " => {}
-                        "•" | "●" => { black += 1; stars += 1 }
+                        "•" | "●" => {
+                            black += 1;
+                            stars += 1;
+                        }
                         _ => stars += 1,
                     }
                 }
@@ -776,7 +705,7 @@ mod tests {
 
     #[test]
     fn the_clouds_follow_the_music_but_only_a_little() {
-        let (tap, mut g) = (Tap::new(), Galaxy::new());
+        let (tap, mut g) = (Tap::new(), Galaxy::default());
         let mut clock = Instant::now();
         let mut glows = Vec::new();
         run_with(&mut g, &tap, SIZE, 7, 0.0, 8.0, music, &mut clock, |g| {
@@ -801,7 +730,7 @@ mod tests {
     fn shooting_stars_are_rare_and_go_every_way() {
         let mut angles = Vec::new();
         for seed in [3u64, 7, 21, 55, 90, 123] {
-            let (tap, mut g) = (Tap::new(), Galaxy::new());
+            let (tap, mut g) = (Tap::new(), Galaxy::default());
             let mut clock = Instant::now();
             let mut births: Vec<f32> = Vec::new();
             let mut most = 0;
@@ -825,7 +754,7 @@ mod tests {
 
     #[test]
     fn a_shooting_star_crosses_the_sky_with_a_trail() {
-        let (tap, mut g) = (Tap::new(), Galaxy::new());
+        let (tap, mut g) = (Tap::new(), Galaxy::default());
         let mut clock = Instant::now();
         let mut best = 0;
         let mut head = false;
@@ -906,8 +835,10 @@ mod tests {
         assert!((0.05..0.13).contains(&count(&|s| s.size == 5)), "giants should be a good few");
         assert!(count(&|s| s.size == 0) > 0.15, "too few faint dots");
         let hollow = |s: &Star| (s.x as f32 - 96.0 * 0.53).abs() < 12.0;
-        let (blue_in, blue_out) = (f.stars.iter().filter(|s| hollow(s) && s.kind == 2).count() as f32 / f.stars.iter().filter(|s| hollow(s)).count().max(1) as f32,
-            f.stars.iter().filter(|s| !hollow(s) && s.kind == 2).count() as f32 / f.stars.iter().filter(|s| !hollow(s)).count().max(1) as f32);
+        let (blue_in, blue_out) = (
+            f.stars.iter().filter(|s| hollow(s) && s.kind == 2).count() as f32 / f.stars.iter().filter(|s| hollow(s)).count().max(1) as f32,
+            f.stars.iter().filter(|s| !hollow(s) && s.kind == 2).count() as f32 / f.stars.iter().filter(|s| !hollow(s)).count().max(1) as f32,
+        );
         assert!(blue_in > blue_out * 1.5, "the hollow should be the blue part ({blue_in:.2} against {blue_out:.2})");
         let kinds = |k: &[u8]| f.stars.iter().filter(|s| k.contains(&s.kind)).count() as f32 / n;
         assert!(kinds(&[3]) < 0.12, "too many white stars");
@@ -931,7 +862,7 @@ mod tests {
     #[test]
     fn few_cells_change_from_frame_to_frame() {
         for size in [(85usize, 12u16), (96, 20), (160, 40)] {
-            let (tap, mut g) = (Tap::new(), Galaxy::new());
+            let (tap, mut g) = (Tap::new(), Galaxy::default());
             let mut clock = Instant::now();
             run(&mut g, &tap, size, 7, 0.0, 2.0, music, &mut clock);
             let mut last = painted(&mut g, size);
@@ -948,62 +879,61 @@ mod tests {
             assert!(mean < 0.20, "{size:?}: {:.1}% of the cells change a frame", mean * 100.0);
         }
     }
-}
 
-#[cfg(test)]
-#[test]
-#[ignore]
-fn galaxy_cells_dump() {
-    use std::time::Duration;
-    let out = std::env::var("GALAXY_OUT").unwrap_or_else(|_| "galaxy_cells".into());
-    std::fs::create_dir_all(&out).unwrap();
-    let cols: usize = std::env::var("GALAXY_COLS").ok().and_then(|v| v.parse().ok()).unwrap_or(96);
-    let rows: u16 = std::env::var("GALAXY_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
-    let seed: u64 = std::env::var("GALAXY_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(7);
-    let at: Vec<f32> = std::env::var("GALAXY_AT").unwrap_or_else(|_| "3.2,6.6,10.5".into()).split(',').filter_map(|v| v.parse().ok()).collect();
-    {
-        let (tap, mut g) = (Tap::new(), Galaxy::new());
-        let mut clock = Instant::now();
-        let rate = tap.rate() as f32;
-        let per = (rate / 30.0) as usize;
-        let hex = |c: Color| match c {
-            Color::Rgb(r, g, b) => format!("{r:02x}{g:02x}{b:02x}"),
-            _ => "000000".into(),
-        };
-        let mut frame = 0usize;
-        for (k, &t) in at.iter().enumerate() {
-            while (frame as f32) / 30.0 < t {
-                let mut w = tap.writer();
-                for i in 0..per {
-                    let tt = (frame * per + i) as f32 / rate;
-                    let beat = tt % 0.5;
-                    let drums = !(5.5..8.0).contains(&tt);
-                    let kick = if drums { 0.55 * (-beat * 12.0).exp() * (TAU * (50.0 * beat + 3.9 * (1.0 - (-18.0 * beat).exp()))).sin() } else { 0.0 };
-                    let bass: f32 = (1..5).map(|k| 0.14 / k as f32 * (TAU * 55.0 * k as f32 * tt).sin()).sum();
-                    let chord: f32 = [220.0f32, 277.2, 329.6].iter().flat_map(|&f| (1..4).map(move |k| 0.05 / k as f32 * (TAU * f * k as f32 * tt).sin())).sum();
-                    let lead = 0.06 * (TAU * 880.0 * tt).sin() + 0.03 * (TAU * 3520.0 * tt).sin() + 0.02 * (TAU * 9000.0 * tt).sin();
-                    let hat = if drums { 0.18 * (-((tt + 0.25) % 0.5) * 40.0).exp() * (TAU * 11000.0 * tt).sin() } else { 0.0 };
-                    w.push((kick + bass + chord + lead + hat).clamp(-1.0, 1.0));
+    #[test]
+    #[ignore]
+    fn galaxy_cells_dump() {
+        let out = std::env::var("GALAXY_OUT").unwrap_or_else(|_| "galaxy_cells".into());
+        std::fs::create_dir_all(&out).unwrap();
+        let cols: usize = std::env::var("GALAXY_COLS").ok().and_then(|v| v.parse().ok()).unwrap_or(96);
+        let rows: u16 = std::env::var("GALAXY_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
+        let seed: u64 = std::env::var("GALAXY_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(7);
+        let at: Vec<f32> = std::env::var("GALAXY_AT").unwrap_or_else(|_| "3.2,6.6,10.5".into()).split(',').filter_map(|v| v.parse().ok()).collect();
+        {
+            let (tap, mut g) = (Tap::new(), Galaxy::default());
+            let mut clock = Instant::now();
+            let rate = tap.rate() as f32;
+            let per = (rate / 30.0) as usize;
+            let hex = |c: Color| match c {
+                Color::Rgb(r, g, b) => format!("{r:02x}{g:02x}{b:02x}"),
+                _ => "000000".into(),
+            };
+            let mut frame = 0usize;
+            for (k, &t) in at.iter().enumerate() {
+                while (frame as f32) / 30.0 < t {
+                    let mut w = tap.writer();
+                    for i in 0..per {
+                        let tt = (frame * per + i) as f32 / rate;
+                        let beat = tt % 0.5;
+                        let drums = !(5.5..8.0).contains(&tt);
+                        let kick = if drums { 0.55 * (-beat * 12.0).exp() * (TAU * (50.0 * beat + 3.9 * (1.0 - (-18.0 * beat).exp()))).sin() } else { 0.0 };
+                        let bass: f32 = (1..5).map(|k| 0.14 / k as f32 * (TAU * 55.0 * k as f32 * tt).sin()).sum();
+                        let chord: f32 =
+                            [220.0f32, 277.2, 329.6].iter().flat_map(|&f| (1..4).map(move |k| 0.05 / k as f32 * (TAU * f * k as f32 * tt).sin())).sum();
+                        let lead = 0.06 * (TAU * 880.0 * tt).sin() + 0.03 * (TAU * 3520.0 * tt).sin() + 0.02 * (TAU * 9000.0 * tt).sin();
+                        let hat = if drums { 0.18 * (-((tt + 0.25) % 0.5) * 40.0).exp() * (TAU * 11000.0 * tt).sin() } else { 0.0 };
+                        w.push((kick + bass + chord + lead + hat).clamp(-1.0, 1.0));
+                    }
+                    drop(w);
+                    clock += Duration::from_millis(33);
+                    g.update(&tap, cols, rows, seed, clock);
+                    frame += 1;
                 }
-                drop(w);
-                clock += Duration::from_millis(33);
-                g.update(&tap, cols, rows, seed, clock);
-                frame += 1;
-            }
-            let area = Rect::new(0, 0, cols as u16, rows);
-            let mut buf = Buffer::empty(area);
-            g.paint(&mut buf, area);
-            let mut text = format!("{cols} {rows}\n");
-            for y in 0..rows {
-                for x in 0..cols as u16 {
-                    let c = &buf[(x, y)];
-                    let sym = if c.symbol().is_empty() { " " } else { c.symbol() };
-                    text.push_str(&format!("{sym}{}{}", hex(c.fg), hex(c.bg)));
+                let area = Rect::new(0, 0, cols as u16, rows);
+                let mut buf = Buffer::empty(area);
+                g.paint(&mut buf, area);
+                let mut text = format!("{cols} {rows}\n");
+                for y in 0..rows {
+                    for x in 0..cols as u16 {
+                        let c = &buf[(x, y)];
+                        let sym = if c.symbol().is_empty() { " " } else { c.symbol() };
+                        text.push_str(&format!("{sym}{}{}", hex(c.fg), hex(c.bg)));
+                    }
+                    text.push('\n');
                 }
-                text.push('\n');
+                let file = format!("{out}/galaxy_{k}_{t:.1}s.cells");
+                std::fs::write(file, text).unwrap();
             }
-            let file = format!("{out}/galaxy_{k}_{t:.1}s.cells");
-            std::fs::write(file, text).unwrap();
         }
     }
 }

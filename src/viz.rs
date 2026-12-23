@@ -1,14 +1,12 @@
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Color;
-use realfft::num_complex::Complex;
-use realfft::{RealFftPlanner, RealToComplex};
 
-use crate::spectrum::{top_frequency, Tap, FFT_SIZE};
-use crate::theme::TraceColors;
+use crate::picture::{AT_REST, Canvas, Fade, Picture, Step, step_of, sticky};
+use crate::spectrum::{Ear, FFT_SIZE, Tap, top_frequency};
+use crate::theme::{THEMES, TraceColors};
 
 const F_LO: f32 = 30.0;
 const TILT_HI: f32 = 3.5;
@@ -22,23 +20,11 @@ const LEVEL_ATTACK: f32 = 2.0;
 const LEVEL_RELEASE: f32 = 10.0;
 const FLUX_HISTORY: usize = 30;
 const REFRACTORY: f32 = 0.09;
-const STALE: Duration = Duration::from_millis(200);
-const SILENCE_PEAK: f32 = 1.0e-4;
-const SILENCE_TAIL: usize = 1024;
-const SILENCE_HOLD: f32 = 0.12;
-const FADE_OUT: f32 = 2.5;
-const FADE_IN: f32 = 0.35;
-const MIN_STEP: f32 = 0.028;
 
 const REGIONS: [(f32, f32); 3] = [(0.0, 0.30), (0.25, 0.72), (0.62, 1.0)];
 
 struct Features {
-    fft: Arc<dyn RealToComplex<f32>>,
-    window: Vec<f32>,
-    input: Vec<f32>,
-    spectrum: Vec<Complex<f32>>,
-    scratch: Vec<Complex<f32>>,
-    power: Vec<f32>,
+    ear: Ear,
     columns: usize,
     rate: u32,
     k0: Vec<usize>,
@@ -62,19 +48,10 @@ struct Features {
     time: f32,
 }
 
-impl Features {
-    fn new() -> Features {
-        let fft = RealFftPlanner::<f32>::new().plan_fft_forward(FFT_SIZE);
-        let window = (0..FFT_SIZE)
-            .map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / FFT_SIZE as f32).cos())
-            .collect();
+impl Default for Features {
+    fn default() -> Self {
         Features {
-            input: fft.make_input_vec(),
-            spectrum: fft.make_output_vec(),
-            scratch: fft.make_scratch_vec(),
-            power: vec![0.0; FFT_SIZE / 2 + 1],
-            fft,
-            window,
+            ear: Ear::default(),
             columns: 0,
             rate: 0,
             k0: Vec::new(),
@@ -98,7 +75,9 @@ impl Features {
             time: 0.0,
         }
     }
+}
 
+impl Features {
     fn layout(&mut self, columns: usize, rate: u32) {
         if columns == self.columns && rate == self.rate {
             return;
@@ -138,43 +117,31 @@ impl Features {
         if n == 0 {
             return true;
         }
-        if !stale {
-            tap.latest(&mut self.input);
-        }
-        let quiet = stale || self.input[FFT_SIZE - SILENCE_TAIL..].iter().all(|x| x.abs() < SILENCE_PEAK);
+        let quiet = stale || !self.ear.hears(tap);
         if quiet {
             self.onset = [0.0; 3];
             self.have_prev = false;
             return true;
         }
 
-        for (x, w) in self.input.iter_mut().zip(&self.window) {
-            *x *= w;
-        }
-        if self.fft.process_with_scratch(&mut self.input, &mut self.spectrum, &mut self.scratch).is_err() {
-            return false;
-        }
-        for (p, c) in self.power.iter_mut().zip(&self.spectrum) {
-            *p = c.norm_sqr();
-        }
-
+        let power = self.ear.power();
         let scale = 1.0 / (FFT_SIZE as f32 * 0.25);
-        let last = self.power.len() - 2;
+        let last = power.len() - 2;
         for b in 0..n {
             let amplitude = if self.k1[b] > self.k0[b] {
-                self.power[self.k0[b]..self.k1[b]].iter().fold(0.0f32, |m, &p| m.max(p)).sqrt()
+                power[self.k0[b]..self.k1[b]].iter().fold(0.0f32, |m, &p| m.max(p)).sqrt()
             } else {
                 let x = self.center_bin[b];
                 let k = (x.floor() as usize).min(last);
                 let f = x - k as f32;
-                self.power[k].sqrt() * (1.0 - f) + self.power[k + 1].sqrt() * f
+                power[k].sqrt() * (1.0 - f) + power[k + 1].sqrt() * f
             };
             self.db[b] = 20.0 * (amplitude * scale + 1e-7).log10() + self.tilt[b];
         }
 
         let top_n = (n / 12).max(4).min(n);
         self.sorted.copy_from_slice(&self.db);
-        self.sorted.sort_unstable_by(|a, b| a.total_cmp(b));
+        self.sorted.sort_unstable_by(f32::total_cmp);
         let top = self.sorted[n - top_n..].iter().sum::<f32>() / top_n as f32;
         let tau = if top > self.level { LEVEL_ATTACK } else { LEVEL_RELEASE };
         self.level += (top - self.level) * (1.0 - (-dt / tau).exp());
@@ -276,13 +243,6 @@ fn pow06(x: f32) -> f32 {
     t[i] + (t[i + 1] - t[i]) * (p - i as f32)
 }
 
-fn sticky(shown: &mut u8, want: usize, top: usize) -> usize {
-    let have = *shown as usize;
-    let now = if want == 0 || want == top || want.abs_diff(have) >= 2 { want } else { have };
-    *shown = now as u8;
-    now
-}
-
 struct Ramp {
     fg: [Color; FG_LEVELS + 1],
     bg: [Color; BG_LEVELS + 1],
@@ -297,11 +257,6 @@ impl Ramp {
     }
 }
 
-fn fade_curve(presence: f32) -> f32 {
-    let p = presence.clamp(0.0, 1.0);
-    p * p * (3.0 - 2.0 * p)
-}
-
 #[derive(Clone, Copy, Default)]
 struct Column {
     len_up: f32,
@@ -313,8 +268,27 @@ struct Column {
     kick: f32,
 }
 
-const AT_REST: f32 = 0.004;
+fn needle_cell(d: usize, len: f32, heat: f32, streak: f32, upper: bool) -> (char, f32) {
+    let df = d as f32;
+    let spike = if len > 0.0 && df <= len { heat } else { 0.0 };
+    let trail = if streak > 0.0 && df <= streak { 0.22 * pow06(1.0 - df / streak) } else { 0.0 };
+    let fg = 1.0 - (1.0 - spike) * (1.0 - trail);
+    let mut glyph = ' ';
+    if fg >= 0.10 {
+        glyph = '|';
+    }
+    let frac = len - len.floor();
+    if df == len.floor() + 1.0 && frac > 0.15 && fg < 0.5 && len > 0.9 && fg >= 0.10 {
+        if frac < 0.45 {
+            glyph = if upper { '.' } else { '\'' };
+        } else if frac < 0.75 {
+            glyph = ':';
+        }
+    }
+    (glyph, fg)
+}
 
+#[derive(Default)]
 pub struct Trace {
     feats: Features,
     columns: usize,
@@ -329,113 +303,27 @@ pub struct Trace {
     hold: Vec<f32>,
     flare: [f32; 3],
     flash: f32,
-    last: Option<Instant>,
-    last_written: usize,
-    quiet_since: Option<Instant>,
+    fade: Fade,
     above: u16,
     cols: Vec<Column>,
-    presence: f32,
-    quiet_for: f32,
-    silent: bool,
     ramp: Option<(usize, Ramp)>,
     shown: Vec<u8>,
     lit: Vec<f32>,
 }
 
-impl Default for Trace {
-    fn default() -> Self {
-        Trace::new()
-    }
-}
-
 impl Trace {
-    pub fn new() -> Trace {
-        Trace {
-            feats: Features::new(),
-            columns: 0,
-            rows: 0,
-            seed: 0,
-            tex_up: Vec::new(),
-            tex_dn: Vec::new(),
-            weights: [Vec::new(), Vec::new(), Vec::new()],
-            amp: Vec::new(),
-            glow: Vec::new(),
-            streak: Vec::new(),
-            hold: Vec::new(),
-            flare: [0.0; 3],
-            flash: 0.0,
-            last: None,
-            last_written: 0,
-            quiet_since: None,
-            above: 0,
-            cols: Vec::new(),
-            presence: 0.0,
-            quiet_for: SILENCE_HOLD,
-            silent: true,
-            ramp: None,
-            shown: Vec::new(),
-            lit: Vec::new(),
-        }
-    }
-
-    pub fn use_theme(&mut self, key: usize, colors: impl FnOnce() -> TraceColors) {
+    fn use_colors(&mut self, key: usize, colors: impl FnOnce() -> TraceColors) {
         if self.ramp.as_ref().map(|r| r.0) != Some(key) {
             self.ramp = Some((key, Ramp::new(&colors())));
         }
     }
 
-    pub fn is_active(&self) -> bool {
-        let fading = if self.silent { self.presence > 0.0 } else { self.presence < 1.0 };
-        fading || self.flash > AT_REST || self.amp.iter().chain(&self.glow).chain(&self.streak).any(|&v| v > AT_REST)
-    }
-
-    pub fn hold(&mut self, now: Instant) {
-        self.last = Some(now);
-        self.quiet_since = None;
-    }
-
-    pub fn update(&mut self, tap: &Tap, columns: usize, rows: u16, seed: u64, now: Instant) {
-        self.resize(columns.max(1), rows, tap.rate().max(1));
-        if seed != self.seed || self.tex_up.len() != self.columns {
-            self.set_seed(seed);
+    fn go_dark(&mut self) {
+        for v in [&mut self.amp, &mut self.glow, &mut self.streak, &mut self.hold, &mut self.feats.target] {
+            v.fill(0.0);
         }
-        let dt = self.last.map(|t| now.saturating_duration_since(t).as_secs_f32());
-        if dt.is_some_and(|dt| dt < MIN_STEP) {
-            return;
-        }
-        let dt = dt.unwrap_or(0.0).min(0.25);
-        self.last = Some(now);
-
-        let written = tap.written();
-        if written != self.last_written {
-            self.last_written = written;
-            self.quiet_since = None;
-        } else if self.quiet_since.is_none() {
-            self.quiet_since = Some(now);
-        }
-        let stale = written == 0 || self.quiet_since.is_some_and(|t| now.saturating_duration_since(t) >= STALE);
-
-        let quiet = self.feats.update(tap, dt, stale);
-        self.quiet_for = if quiet { (self.quiet_for + dt).min(10.0) } else { 0.0 };
-        self.silent = self.quiet_for >= SILENCE_HOLD;
-        self.fade(dt);
-        self.step(dt);
-    }
-
-    fn fade(&mut self, dt: f32) {
-        if self.silent {
-            self.presence = (self.presence - dt / FADE_OUT).max(0.0);
-            if self.presence <= 0.0 {
-                for v in [&mut self.amp, &mut self.glow, &mut self.streak, &mut self.hold] {
-                    v.iter_mut().for_each(|x| *x = 0.0);
-                }
-                self.feats.target.iter_mut().for_each(|x| *x = 0.0);
-                self.flare = [0.0; 3];
-                self.flash = 0.0;
-            }
-        } else {
-            self.presence = (self.presence + dt / FADE_IN).min(1.0);
-        }
+        self.flare = [0.0; 3];
+        self.flash = 0.0;
     }
 
     fn resize(&mut self, columns: usize, rows: u16, rate: u32) {
@@ -499,13 +387,53 @@ impl Trace {
         self.flash = self.flare.iter().fold(0.0f32, |m, &f| m.max(f));
     }
 
-    pub fn paint(&mut self, buf: &mut Buffer, area: Rect) {
-        let area = area.intersection(buf.area);
-        let Some((_, ramp)) = &self.ramp else { return };
-        if area.is_empty() || area.width as usize != self.columns || area.height != self.rows {
-            return;
+    #[cfg(test)]
+    pub fn amps(&self) -> &[f32] {
+        &self.amp
+    }
+
+    #[cfg(test)]
+    pub fn flash(&self) -> f32 {
+        self.flash
+    }
+
+    #[cfg(test)]
+    pub fn presence(&self) -> f32 {
+        self.fade.presence()
+    }
+}
+
+impl Picture for Trace {
+    fn use_theme(&mut self, theme: usize) {
+        self.use_colors(theme, || THEMES[theme].trace_colors());
+    }
+
+    fn is_active(&self) -> bool {
+        self.fade.is_moving() || self.flash > AT_REST || self.amp.iter().chain(&self.glow).chain(&self.streak).any(|&v| v > AT_REST)
+    }
+
+    fn hold(&mut self, now: Instant) {
+        self.fade.hold(now);
+    }
+
+    fn update(&mut self, tap: &Tap, columns: usize, rows: u16, seed: u64, now: Instant) {
+        self.resize(columns.max(1), rows, tap.rate().max(1));
+        if seed != self.seed || self.tex_up.len() != self.columns {
+            self.set_seed(seed);
         }
-        let (cols, rows) = (self.columns, area.height as usize);
+        let Some(Step { dt, stale }) = self.fade.step(tap, now) else { return };
+        let quiet = self.feats.update(tap, dt, stale);
+        self.fade.hear(quiet, dt);
+        if self.fade.is_gone() {
+            self.go_dark();
+        }
+        self.step(dt);
+    }
+
+    fn paint(&mut self, buf: &mut Buffer, area: Rect) {
+        let Some((_, ramp)) = &self.ramp else { return };
+        let Some(mut canvas) = Canvas::new(buf, area, self.columns, self.rows) else { return };
+        let (cols, rows) = (self.columns, self.rows as usize);
         let above = self.above as usize;
         let below = rows - 1 - above;
         let reach = above.max(1) as f32;
@@ -514,25 +442,10 @@ impl Trace {
         if shown.len() != cols * rows {
             shown = vec![0; cols * rows];
         }
-        let width = buf.area.width as usize;
-        let mut put = |x: usize, y: usize, glyph: u8, fg: Color, bg: Color| {
-            let cell = &mut buf.content[(y - buf.area.y as usize) * width + (x - buf.area.x as usize)];
-            cell.reset();
-            if glyph != b' ' {
-                cell.set_char(glyph as char);
-            }
-            cell.fg = fg;
-            cell.bg = bg;
-        };
 
-        let shows = fade_curve(self.presence);
+        let shows = self.fade.shows();
         if shows <= 0.0 {
-            let flat = ramp.bg[0];
-            for y in 0..rows {
-                for c in 0..cols {
-                    put(area.x as usize + c, area.y as usize + y, b' ', flat, flat);
-                }
-            }
+            canvas.fill(ramp.bg[0]);
             shown.fill(0);
             self.shown = shown;
             return;
@@ -556,13 +469,11 @@ impl Trace {
             };
         }
 
-        let level = |v: f32, steps: usize| ((v * steps as f32 + 0.5) as usize).min(steps);
         let mut lit = std::mem::take(&mut self.lit);
         lit.resize(cols, 0.0);
         for s in -(above as isize)..=(below as isize) {
             let d = s.unsigned_abs();
             let row = (above as isize + s) as usize;
-            let y = area.y as usize + row;
 
             for (c, l) in lit.iter_mut().enumerate() {
                 let col = &self.cols[c];
@@ -579,66 +490,30 @@ impl Trace {
                 let col = self.cols[c];
                 let beside = |i: isize| if i < 0 || i >= cols as isize { 0.0 } else { lit[i as usize] };
                 let glow = lit[c].max(SPREAD * beside(c as isize - 1)).max(SPREAD * beside(c as isize + 1));
-                let want = level(glow * shows, BG_LEVELS);
+                let want = step_of(glow * shows, BG_LEVELS);
                 let bg = ramp.bg[sticky(&mut shown[row * cols + c], want, BG_LEVELS)];
 
                 let (glyph, hot) = if d > above {
-                    (b' ', 0.0)
+                    (' ', 0.0)
                 } else if s < 0 {
-                    self.needle_cell(d, col.len_up, col.heat_up, col.streak, true)
+                    needle_cell(d, col.len_up, col.heat_up, col.streak, true)
                 } else if s > 0 {
-                    self.needle_cell(d, col.len_dn, col.heat_dn, col.streak, false)
+                    needle_cell(d, col.len_dn, col.heat_dn, col.streak, false)
                 } else {
-                    let (up, a) = self.needle_cell(1, col.len_up, col.heat_up, col.streak, true);
-                    let (down, b) = self.needle_cell(1, col.len_dn, col.heat_dn, col.streak, false);
-                    (if up != b' ' || down != b' ' { b'|' } else { b' ' }, a.max(b))
+                    let (up, a) = needle_cell(1, col.len_up, col.heat_up, col.streak, true);
+                    let (down, b) = needle_cell(1, col.len_dn, col.heat_dn, col.streak, false);
+                    (if up != ' ' || down != ' ' { '|' } else { ' ' }, a.max(b))
                 };
                 let hot = hot * shows;
-                let x = area.x as usize + c;
-                if glyph != b' ' && hot >= 0.10 {
-                    put(x, y, glyph, ramp.fg[level(hot, FG_LEVELS)], bg);
+                if glyph != ' ' && hot >= 0.10 {
+                    canvas.put(c, row, glyph, ramp.fg[step_of(hot, FG_LEVELS)], bg);
                 } else {
-                    put(x, y, b' ', bg, bg);
+                    canvas.put(c, row, ' ', bg, bg);
                 }
             }
         }
         self.lit = lit;
         self.shown = shown;
-    }
-
-    fn needle_cell(&self, d: usize, len: f32, heat: f32, streak: f32, upper: bool) -> (u8, f32) {
-        let df = d as f32;
-        let spike = if len > 0.0 && df <= len { heat } else { 0.0 };
-        let trail = if streak > 0.0 && df <= streak { 0.22 * pow06(1.0 - df / streak) } else { 0.0 };
-        let fg = 1.0 - (1.0 - spike) * (1.0 - trail);
-        let mut glyph = b' ';
-        if fg >= 0.10 {
-            glyph = b'|';
-        }
-        let frac = len - len.floor();
-        if df == len.floor() + 1.0 && frac > 0.15 && fg < 0.5 && len > 0.9 && fg >= 0.10 {
-            if frac < 0.45 {
-                glyph = if upper { b'.' } else { b'\'' };
-            } else if frac < 0.75 {
-                glyph = b':';
-            }
-        }
-        (glyph, fg)
-    }
-
-    #[cfg(test)]
-    pub fn amps(&self) -> &[f32] {
-        &self.amp
-    }
-
-    #[cfg(test)]
-    pub fn flash(&self) -> f32 {
-        self.flash
-    }
-
-    #[cfg(test)]
-    pub fn presence(&self) -> f32 {
-        self.presence
     }
 }
 
@@ -665,23 +540,6 @@ mod tests {
     }
 
     #[test]
-    fn a_background_level_holds_until_the_wanted_one_is_two_steps_away() {
-        let mut shown = 5u8;
-        assert_eq!((sticky(&mut shown, 6, 16), shown), (5, 5));
-        assert_eq!((sticky(&mut shown, 4, 16), shown), (5, 5));
-        assert_eq!((sticky(&mut shown, 7, 16), shown), (7, 7));
-        assert_eq!((sticky(&mut shown, 3, 16), shown), (3, 3));
-        assert_eq!((sticky(&mut shown, 0, 16), shown), (0, 0));
-        assert_eq!((sticky(&mut shown, 1, 16), shown), (0, 0));
-        shown = 15;
-        assert_eq!((sticky(&mut shown, 16, 16), shown), (16, 16));
-        let mut shown = 8u8;
-        for want in [8, 9, 8, 9, 9, 8, 7, 8, 9, 7, 9] {
-            assert_eq!(sticky(&mut shown, want, 16), 8);
-        }
-    }
-
-    #[test]
     fn the_streak_curve_matches_the_power_it_stands_for() {
         for i in 0..=1000 {
             let x = i as f32 / 1000.0;
@@ -692,20 +550,6 @@ mod tests {
             }
         }
         assert_eq!((pow06(-1.0), pow06(2.0)), (0.0, 1.0));
-    }
-
-    #[test]
-    fn a_fade_is_eased_at_both_ends_and_only_ever_rises() {
-        assert_eq!((fade_curve(0.0), fade_curve(1.0)), (0.0, 1.0));
-        assert_eq!((fade_curve(-1.0), fade_curve(2.0)), (0.0, 1.0));
-        assert!((fade_curve(0.5) - 0.5).abs() < 1e-6);
-        assert!(fade_curve(0.05) < 0.01 && fade_curve(0.95) > 0.99);
-        let mut last = 0.0;
-        for i in 0..=1000 {
-            let v = fade_curve(i as f32 / 1000.0);
-            assert!(v >= last, "{i}: {v} after {last}");
-            last = v;
-        }
     }
 
     #[test]
@@ -728,7 +572,9 @@ mod tests {
         }
         assert!(!code.contains("Color::Rgb"), "a color made here");
         assert!(!code.contains("Color::Indexed"), "a color made here");
-        let hex_literal = |s: &str| s.match_indices("0x").any(|(i, _)| s[i + 2..].chars().take_while(|c| c.is_ascii_hexdigit() || *c == '_').filter(|c| *c != '_').count() == 6);
+        let hex_literal = |s: &str| {
+            s.match_indices("0x").any(|(i, _)| s[i + 2..].chars().take_while(|c| c.is_ascii_hexdigit() || *c == '_').filter(|c| *c != '_').count() == 6)
+        };
         assert!(!hex_literal(code), "a six-digit color literal");
     }
 }

@@ -1,26 +1,25 @@
+use std::collections::HashSet;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use crate::m3u::{self, Playlist};
+use crate::scroll;
 
 pub fn dir() -> PathBuf {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| crate::fsx::home().join(".config"));
+    let base = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| crate::fsx::home().join(".config"));
     let dir = base.join("urchin").join("playlists");
     let old = crate::settings::config_dir().join("playlists");
     if !dir.exists() && old != dir && old.is_dir() {
         if let Some(parent) = dir.parent() {
-            let _ = fs::create_dir_all(parent);
+            let _ = crate::fsx::create_private_dir(parent);
         }
         let _ = fs::rename(&old, &dir);
     }
     dir
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Imported {
     pub path: PathBuf,
     pub songs: usize,
@@ -28,13 +27,8 @@ pub struct Imported {
 }
 
 pub fn list_in(library: &Path) -> Vec<PathBuf> {
-    let mut found: Vec<PathBuf> = fs::read_dir(library)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| m3u::is_playlist(p) && p.is_file())
-        .collect();
+    let mut found: Vec<PathBuf> =
+        fs::read_dir(library).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| m3u::is_playlist(p) && p.is_file()).collect();
     found.sort_by(|a, b| natord::compare_ignore_case(&name_of(a), &name_of(b)));
     found
 }
@@ -51,7 +45,7 @@ pub fn import_into(src: &Path, library: &Path) -> io::Result<Imported> {
     let tracks = playlist.tracks(crate::fsx::is_audio);
     let summary = |path: PathBuf| Imported { path, songs: tracks.paths.len(), skipped: tracks.skipped };
 
-    fs::create_dir_all(library)?;
+    crate::fsx::create_private_dir(library)?;
     let already_here = match (fs::canonicalize(src), fs::canonicalize(library)) {
         (Ok(s), Ok(l)) => s.parent() == Some(l.as_path()),
         _ => false,
@@ -68,7 +62,7 @@ pub fn import_into(src: &Path, library: &Path) -> io::Result<Imported> {
         dest = library.join(format!("{stem}_{n}.m3u8"));
         n += 1;
     }
-    playlist.save_absolute(&dest)?;
+    playlist.save(&dest)?;
     Ok(summary(dest))
 }
 
@@ -105,14 +99,13 @@ pub fn create_in(name: &str, library: &Path) -> io::Result<PathBuf> {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "the playlist needs a name"));
     }
     let stem = file_stem_for(name);
-    fs::create_dir_all(library)?;
+    crate::fsx::create_private_dir(library)?;
     let mut n = 1;
     loop {
         let file = if n == 1 { format!("{stem}.m3u8") } else { format!("{stem}_{n}.m3u8") };
         let dest = library.join(file);
         match fs::OpenOptions::new().write(true).create_new(true).open(&dest) {
             Ok(mut f) => {
-                use std::io::Write;
                 f.write_all(b"#EXTM3U\n")?;
                 return Ok(dest);
             }
@@ -125,36 +118,42 @@ pub fn create_in(name: &str, library: &Path) -> io::Result<PathBuf> {
 pub fn save_songs_as(name: &str, library: &Path, songs: &[PathBuf]) -> io::Result<PathBuf> {
     let path = create_in(name, library)?;
     let list = Playlist::from_paths(songs);
-    if let Err(e) = list.save_absolute(&path) {
+    if let Err(e) = list.save(&path) {
         let _ = fs::remove_file(&path);
         return Err(e);
     }
     Ok(path)
 }
 
-pub fn add_song(playlist: &Path, song: &Path) -> io::Result<bool> {
+pub fn add_songs(playlist: &Path, songs: &[PathBuf]) -> io::Result<usize> {
     let bytes = fs::read(playlist)?;
     if std::str::from_utf8(&bytes).is_err() {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "the playlist isn't UTF-8 text"));
     }
     let base = playlist.parent().unwrap_or_else(|| Path::new(""));
-    let already = Playlist::parse(&bytes, base).items.iter().any(|i| matches!(&i.target, m3u::Target::Path(p) if p == song));
-    if already {
-        return Ok(false);
-    }
-    let line = song
-        .to_str()
-        .filter(|s| !s.contains(['\r', '\n']))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the file name can't be written to a playlist"))?;
+    let there = Playlist::parse(&bytes, base);
+    let mut seen: HashSet<&Path> = there.items.iter().filter_map(|i| i.target.path()).collect();
     let mut add = String::new();
     if !bytes.is_empty() && !bytes.ends_with(b"\n") {
         add.push('\n');
     }
-    add.push_str(line);
-    add.push('\n');
-    use std::io::Write;
-    fs::OpenOptions::new().append(true).open(playlist)?.write_all(add.as_bytes())?;
-    Ok(true)
+    let mut added = 0;
+    for song in songs {
+        if !seen.insert(song) {
+            continue;
+        }
+        let line = song
+            .to_str()
+            .filter(|s| !s.contains(['\r', '\n']))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the file name can't be written to a playlist"))?;
+        add.push_str(line);
+        add.push('\n');
+        added += 1;
+    }
+    if added > 0 {
+        fs::OpenOptions::new().append(true).open(playlist)?.write_all(add.as_bytes())?;
+    }
+    Ok(added)
 }
 
 pub struct View {
@@ -197,12 +196,12 @@ impl View {
         self.skipped = 0;
         self.song_selected = 0;
         self.song_offset = 0;
-        if let Some(file) = self.files.get(self.selected) {
-            if let Ok(pl) = Playlist::open(file) {
-                let t = pl.tracks(crate::fsx::is_audio);
-                self.songs = t.paths;
-                self.skipped = t.skipped;
-            }
+        if let Some(file) = self.files.get(self.selected)
+            && let Ok(pl) = Playlist::open(file)
+        {
+            let t = pl.tracks(crate::fsx::is_audio);
+            self.songs = t.paths;
+            self.skipped = t.skipped;
         }
     }
 
@@ -215,7 +214,7 @@ impl View {
             self.selected = i;
             self.load_songs();
         }
-        keep_visible(self.selected, &mut self.offset, height);
+        self.offset = scroll::to_show(self.selected, self.offset, height);
     }
 
     pub fn select_song(&mut self, i: usize, height: usize) {
@@ -223,26 +222,23 @@ impl View {
             return;
         }
         self.song_selected = i.min(self.songs.len() - 1);
-        keep_visible(self.song_selected, &mut self.song_offset, height);
+        self.song_offset = scroll::to_show(self.song_selected, self.song_offset, height);
+    }
+
+    pub fn scroll(&mut self, songs: bool, lines: isize, height: usize) {
+        if songs {
+            self.song_offset = scroll::by(lines, self.song_offset, self.songs.len(), height);
+        } else {
+            self.offset = scroll::by(lines, self.offset, self.files.len(), height);
+        }
     }
 
     pub fn step(&mut self, delta: isize, height: usize) {
         if self.on_songs {
-            let to = (self.song_selected as isize + delta).max(0) as usize;
-            self.select_song(to, height);
+            self.select_song(self.song_selected.saturating_add_signed(delta), height);
         } else {
-            let to = (self.selected as isize + delta).max(0) as usize;
-            self.select_list(to, height);
+            self.select_list(self.selected.saturating_add_signed(delta), height);
         }
-    }
-}
-
-fn keep_visible(selected: usize, offset: &mut usize, height: usize) {
-    let h = height.max(1);
-    if selected < *offset {
-        *offset = selected;
-    } else if selected >= *offset + h {
-        *offset = selected + 1 - h;
     }
 }
 
@@ -331,7 +327,7 @@ mod tests {
     }
 
     #[test]
-    fn add_song_appends_once_and_leaves_the_rest_alone() {
+    fn added_songs_are_appended_once_and_the_rest_is_left_alone() {
         let root = scratch("add");
         let a = root.join("a.wav");
         let b = root.join("b.wav");
@@ -339,13 +335,31 @@ mod tests {
         fs::write(&b, b"x").unwrap();
         let list = root.join("mix.m3u8");
         fs::write(&list, format!("#EXTM3U\n#EXTINF:5,Keep Me\n{}", a.display())).unwrap();
-        assert!(add_song(&list, &b).unwrap());
-        assert!(!add_song(&list, &b).unwrap(), "a second add changes nothing");
-        assert!(!add_song(&list, &a).unwrap(), "already in the file");
+        let add = |songs: &[&PathBuf]| add_songs(&list, &songs.iter().copied().cloned().collect::<Vec<_>>()).unwrap();
+        assert_eq!(add(&[&b]), 1);
+        assert_eq!(add(&[&b]), 0, "a second add changes nothing");
+        assert_eq!(add(&[&a]), 0, "already in the file");
         assert_eq!(fs::read_to_string(&list).unwrap(), format!("#EXTM3U\n#EXTINF:5,Keep Me\n{}\n{}\n", a.display(), b.display()));
         let t = Playlist::open(&list).unwrap().tracks(crate::fsx::is_audio);
         assert_eq!(t.paths, vec![a, b]);
-        assert!(add_song(&root.join("missing.m3u8"), &root.join("c.wav")).is_err());
+        assert!(add_songs(&root.join("missing.m3u8"), &[root.join("c.wav")]).is_err());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn many_songs_are_added_in_one_go_and_each_only_once() {
+        let root = scratch("add_many");
+        let list = root.join("mix.m3u8");
+        let song = |i: usize| root.join(format!("{i:05}.wav"));
+        fs::write(&list, format!("#EXTM3U\n{}\n", song(3).display())).unwrap();
+        let songs: Vec<PathBuf> = (0..20_000).chain([7, 8, 9]).map(song).collect();
+        let began = std::time::Instant::now();
+        assert_eq!(add_songs(&list, &songs).unwrap(), 19_999);
+        assert!(began.elapsed() < std::time::Duration::from_secs(5), "{:?}", began.elapsed());
+        let there = Playlist::open(&list).unwrap();
+        assert_eq!(there.items.len(), 20_000);
+        assert_eq!(there.items[0].target.path(), Some(song(3).as_path()));
+        assert_eq!(there.items[1].target.path(), Some(song(0).as_path()));
         fs::remove_dir_all(&root).unwrap();
     }
 

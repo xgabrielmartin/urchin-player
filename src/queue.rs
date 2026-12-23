@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::m3u::Playlist;
+use crate::scroll;
 
 pub struct View {
     pub selected: usize,
@@ -25,19 +26,12 @@ impl View {
     }
 
     pub fn step(&mut self, delta: isize, len: usize, height: usize) {
-        let to = (self.selected as isize).saturating_add(delta).max(0) as usize;
-        self.select(to, len, height);
+        self.select(self.selected.saturating_add_signed(delta), len, height);
     }
 
     pub fn clamp(&mut self, len: usize, height: usize) {
-        let h = height.max(1);
         self.selected = self.selected.min(len.saturating_sub(1));
-        if self.selected < self.offset {
-            self.offset = self.selected;
-        } else if self.selected >= self.offset + h {
-            self.offset = self.selected + 1 - h;
-        }
-        self.offset = self.offset.min(len.saturating_sub(h));
+        self.offset = scroll::to_show(self.selected, self.offset, height).min(scroll::last_offset(len, height));
     }
 }
 
@@ -100,10 +94,7 @@ impl Keeper {
             return;
         }
         self.saved = queue.clone();
-        if let Some(dir) = self.file.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = Playlist::from_paths(queue).save_absolute(&self.file);
+        let _ = Playlist::from_paths(queue).save(&self.file);
     }
 }
 

@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek};
 use std::path::Path;
 
 use symphonia::core::meta::well_known::METADATA_ID_WAVE;
@@ -9,6 +9,8 @@ use symphonia_metadata::embedded::riff::parse_riff_info_chunk;
 const INFO: MetadataInfo = MetadataInfo { metadata: METADATA_ID_WAVE, short_name: "wave", long_name: "Waveform Audio File Format" };
 
 const MAX_LIST: u32 = 1 << 20;
+
+const MAX_CHUNKS: usize = 1 << 10;
 
 pub fn tags(path: &Path) -> Vec<Tag> {
     let Ok(file) = File::open(path) else { return Vec::new() };
@@ -26,7 +28,7 @@ fn read(r: &mut (impl Read + Seek), builder: &mut MetadataBuilder) -> Option<()>
     if &head[0..4] != b"RIFF" || &head[8..12] != b"WAVE" {
         return None;
     }
-    loop {
+    for _ in 0..MAX_CHUNKS {
         let mut chunk = [0u8; 8];
         if r.read_exact(&mut chunk).is_err() {
             return Some(());
@@ -41,12 +43,13 @@ fn read(r: &mut (impl Read + Seek), builder: &mut MetadataBuilder) -> Option<()>
                 info_entries(&list[4..], builder);
             }
             if len % 2 == 1 {
-                r.seek(SeekFrom::Current(1)).ok()?;
+                r.seek_relative(1).ok()?;
             }
         } else {
-            r.seek(SeekFrom::Current(i64::try_from(padded).ok()?)).ok()?;
+            r.seek_relative(i64::try_from(padded).ok()?).ok()?;
         }
     }
+    Some(())
 }
 
 fn info_entries(mut buf: &[u8], builder: &mut MetadataBuilder) {
@@ -81,6 +84,16 @@ mod tests {
         assert!(t.iter().any(|t| matches!(&t.std, Some(StandardTag::TrackTitle(v)) if v.trim_end_matches('\0') == "Time")));
         assert!(t.iter().any(|t| matches!(&t.std, Some(StandardTag::Artist(v)) if v.trim_end_matches('\0') == "Pink Floyd")));
         assert!(t.iter().any(|t| matches!(&t.std, Some(StandardTag::Album(v)) if v.trim_end_matches('\0') == "Dark Side")));
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn a_file_padded_with_empty_chunks_is_given_up_on() {
+        let mut wav = wav_with_tags(&[]);
+        wav.extend(b"junk\0\0\0\0".repeat(MAX_CHUNKS));
+        wav.extend(b"LIST\x10\0\0\0INFOINAM\x04\0\0\0Late");
+        let p = scratch("chunks", &wav);
+        assert!(tags(&p).is_empty());
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 

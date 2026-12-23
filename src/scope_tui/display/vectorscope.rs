@@ -1,8 +1,5 @@
 use crossterm::event::{Event, KeyCode};
-use ratatui::{
-	style::Style,
-	widgets::{Axis, GraphType},
-};
+use ratatui::widgets::GraphType;
 
 use crate::scope_tui::SampleTape;
 
@@ -18,8 +15,8 @@ impl DisplayMode for Vectorscope {
 		format!("{index}")
 	}
 
-	fn axis(&'_ self, cfg: &GraphConfig, _: Dimension) -> Axis<'_> {
-		Axis::default().style(Style::default().fg(cfg.axis_color)).bounds([-cfg.scale, cfg.scale])
+	fn bounds(&self, cfg: &GraphConfig, _: Dimension) -> [f64; 2] {
+		[-cfg.scale, cfg.scale]
 	}
 
 	fn references(&self, _cfg: &GraphConfig) -> Vec<DataSet> {

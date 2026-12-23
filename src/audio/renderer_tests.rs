@@ -1,5 +1,10 @@
 use super::*;
+use crate::audio::renderer::Renderer;
+use crate::audio::source::resampler;
+use crate::audio::test_open;
+use crate::eq::{Curve, Store};
 use std::fs;
+use std::sync::Mutex;
 
 fn shared(volume: f32, eq: bool) -> Arc<Shared> {
     Arc::new(Shared::new(volume, Arc::new(Mutex::new(Store::default())), eq))
@@ -27,6 +32,20 @@ fn temp_dir(name: &str) -> PathBuf {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+#[test]
+fn every_real_sample_rate_is_resampled_and_made_up_ones_are_refused() {
+    for to in [44_100, 48_000, 96_000, 192_000] {
+        for from in [
+            8_000, 11_025, 16_000, 22_050, 32_000, 37_800, 44_056, 44_100, 47_952, 48_000, 88_200, 96_000, 176_400, 192_000, 352_800, 384_000, 705_600, 768_000,
+        ] {
+            assert_eq!(resampler(from, to).unwrap().is_none(), from == to, "{from} to {to}");
+        }
+        for from in [0, 1, 7, 999, 999_983, 9_999_991, 2_147_483_647, 4_294_967_291] {
+            assert!(resampler(from, to).is_err(), "{from} to {to}");
+        }
+    }
 }
 
 #[test]
@@ -76,7 +95,7 @@ fn a_songs_eq_starts_on_its_first_frame_not_at_the_next_buffer() {
     {
         let mut eq = sh.eq.lock().unwrap();
         for (start, filter) in [(0, Filter::flat()), (100, quieter)] {
-            eq.slots.push_back(EqSlot { start, song: PathBuf::new(), curve: Curve::default(), filter });
+            eq.slots.push_back(EqSlot { start, song: PathBuf::new(), filter });
         }
         eq.version += 1;
     }
@@ -154,7 +173,7 @@ fn split_tone(dir: &Path, rate: u32, lengths: &[usize]) -> Vec<PathBuf> {
 
 fn play_through(songs: Vec<PathBuf>, out_rate: u32) -> Vec<f32> {
     let sh = shared(1.0, false);
-    let mut p = Player::new(sh.clone(), out_rate, None);
+    let mut p = Player::new(sh.clone(), out_rate);
     let mut r = Renderer::new(sh.clone(), p.ring.clone(), 2, out_rate);
     p.start(songs, 0);
     let mut got = Vec::new();
@@ -196,9 +215,7 @@ fn resampled_songs_play_back_to_back_with_no_gap_or_delay() {
     let amp = 8000.0 / 32768.0;
     let ideal = |k: usize| (amp * (k as f64 / 48_000.0 * 440.0 * std::f64::consts::TAU).sin()) as f32;
     let edge = 64;
-    let (worst, at) = (edge..got.len() - edge)
-        .map(|k| ((got[k] - ideal(k)).abs(), k))
-        .fold((0.0f32, 0), |a, b| if b.0 > a.0 { b } else { a });
+    let (worst, at) = (edge..got.len() - edge).map(|k| ((got[k] - ideal(k)).abs(), k)).fold((0.0f32, 0), |a, b| if b.0 > a.0 { b } else { a });
     let joins: Vec<usize> = lengths
         .iter()
         .scan(0, |a, &l| {
@@ -219,9 +236,8 @@ fn resample_report() {
     let dir = temp_dir("resample_report");
     let mut report = String::new();
     let amp = 8000.0 / 32768.0;
-    let hash = |v: &[f32]| v.iter().fold(0xcbf29ce484222325u64, |h, s| {
-        s.to_bits().to_le_bytes().iter().fold(h, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3))
-    });
+    let hash =
+        |v: &[f32]| v.iter().fold(0xcbf29ce484222325u64, |h, s| s.to_bits().to_le_bytes().iter().fold(h, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3)));
     for (from, to) in [(44_100, 48_000), (48_000, 44_100), (96_000, 48_000), (22_050, 48_000), (88_200, 44_100), (32_000, 48_000)] {
         let lengths: Vec<usize> = [13_337usize, 9_001, 20_011].iter().map(|l| l * from as usize / 44_100).collect();
         let songs = split_tone(&dir.join(format!("{from}_{to}")), from, &lengths);
@@ -289,7 +305,7 @@ fn the_next_song_and_its_eq_start_exactly_at_the_join() {
     let lengths = [13_337, 9_001, 20_011];
     let songs = split_tone(&dir, 44_100, &lengths);
     let sh = shared(1.0, false);
-    let mut p = Player::new(sh.clone(), 48_000, None);
+    let mut p = Player::new(sh.clone(), 48_000);
     p.ring = Arc::new(Ring::new(1 << 17));
     p.start(songs, 0);
     while p.fill() {}
@@ -322,10 +338,7 @@ fn a_change_of_rate_between_songs_leaves_no_gap_either() {
         let ideal = |k: usize| (amp * (k as f64 / 48_000.0 * 440.0 * std::f64::consts::TAU).sin()) as f32;
         let worst = (at + 600..at + len - 600).map(|k| (got[k] - ideal(k - at)).abs()).fold(0.0f32, f32::max);
         assert!(worst < 0.002, "song {n} off by {worst}");
-        let quiet = (at.saturating_sub(64)..(at + 64).min(got.len()))
-            .collect::<Vec<_>>()
-            .windows(40)
-            .any(|w| w.iter().all(|&k| got[k].abs() < 1e-4));
+        let quiet = (at.saturating_sub(64)..(at + 64).min(got.len())).collect::<Vec<_>>().windows(40).any(|w| w.iter().all(|&k| got[k].abs() < 1e-4));
         assert!(!quiet, "a gap at the start of song {n}");
         at += len;
     }
@@ -344,7 +357,7 @@ fn audio_the_ring_has_no_room_for_waits_its_turn_and_is_not_lost() {
     }
 
     let sh = shared(1.0, false);
-    let mut p = Player::new(sh.clone(), 48_000, None);
+    let mut p = Player::new(sh.clone(), 48_000);
     p.ring = Arc::new(Ring::new(1000));
     let mut r = Renderer::new(sh.clone(), p.ring.clone(), 2, 48_000);
     p.start(vec![song], 0);
@@ -380,7 +393,7 @@ fn changing_repeat_cuts_back_audio_still_waiting_for_room() {
         })
         .collect();
     let sh = shared(1.0, false);
-    let mut p = Player::new(sh.clone(), 48_000, None);
+    let mut p = Player::new(sh.clone(), 48_000);
     p.ring = Arc::new(Ring::new(2000));
     let mut r = Renderer::new(sh, p.ring.clone(), 2, 48_000);
     p.start(songs, 0);
@@ -411,7 +424,7 @@ fn changing_repeat_cuts_back_audio_still_waiting_for_room() {
         }
         if let Some(m) = p.audible().filter(|m| current != Some(m.start)) {
             current = Some(m.start);
-            heard.push(m.index);
+            heard.extend(m.index);
         }
         let mut buf = vec![0.0f32; 2 * 480];
         r.fill(&mut buf);
@@ -429,7 +442,7 @@ fn a_queue_brought_back_is_held_where_it_was_and_carries_on_from_there() {
         crate::tests::write_wav(s, 44_100, 3.0);
     }
     let sh = shared(1.0, false);
-    let mut p = Player::new(sh.clone(), 48_000, None);
+    let mut p = Player::new(sh.clone(), 48_000);
     handle_offline(&mut p, Cmd::Load(songs.clone(), Some((1, 1.5))));
     p.publish();
     let st = sh.status.lock().unwrap().clone();
@@ -469,13 +482,13 @@ fn a_queue_brought_back_is_held_where_it_was_and_carries_on_from_there() {
     }
     assert!((p.position().unwrap() - 2.0).abs() < 0.04, "{:?}", p.position());
 
-    let mut q = Player::new(sh.clone(), 48_000, None);
+    let mut q = Player::new(sh.clone(), 48_000);
     handle(&mut q, Cmd::Load(songs.clone(), Some((2, 0.5))));
     assert!(q.lost.is_some() && !q.active);
     q.resume_held();
     assert!(q.active && (q.position().unwrap() - 0.5).abs() < 0.03);
 
-    let mut z = Player::new(sh, 48_000, None);
+    let mut z = Player::new(sh, 48_000);
     handle_offline(&mut z, Cmd::Load(songs, Some((7, 1.0))));
     assert!(z.lost.is_none() && z.queue.len() == 3);
     let _ = fs::remove_dir_all(&dir);
@@ -487,7 +500,7 @@ fn a_lost_output_stops_the_player_where_it_was_and_the_next_one_resumes_there() 
     let song = dir.join("a.wav");
     crate::tests::write_wav(&song, 44_100, 3.0);
     let sh = shared(1.0, false);
-    let mut p = Player::new(sh.clone(), 48_000, None);
+    let mut p = Player::new(sh.clone(), 48_000);
     let mut r = Renderer::new(sh.clone(), p.ring.clone(), 2, 48_000);
     p.start(vec![song], 0);
     for _ in 0..50 {
@@ -542,7 +555,7 @@ fn a_ring_with_little_room_over_a_second_plays_every_frame_once() {
     }
 
     let sh = shared(1.0, false);
-    let mut p = Player::new(sh.clone(), 32_000, None);
+    let mut p = Player::new(sh.clone(), 32_000);
     assert_eq!(p.ring.capacity(), 32_768);
     let mut r = Renderer::new(sh.clone(), p.ring.clone(), 2, 32_000);
     p.start(vec![song], 0);

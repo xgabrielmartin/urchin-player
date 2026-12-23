@@ -7,18 +7,14 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::fsx;
 use crate::library::Index;
+use crate::scroll;
 
 const SEP: &str = " › ";
 const CUT: &str = "… › ";
 const APOSTROPHES: [char; 4] = ['\'', '\u{2019}', '\u{2018}', '\u{2bc}'];
 
 pub fn fold(s: &str) -> String {
-    s.nfd()
-        .filter(|c| !('\u{300}'..='\u{36f}').contains(c))
-        .nfc()
-        .flat_map(char::to_lowercase)
-        .filter(|c| !APOSTROPHES.contains(c))
-        .collect()
+    s.nfd().filter(|c| !('\u{300}'..='\u{36f}').contains(c)).nfc().flat_map(char::to_lowercase).filter(|c| !APOSTROPHES.contains(c)).collect()
 }
 
 pub fn words(query: &str) -> Vec<String> {
@@ -110,7 +106,18 @@ impl Search {
     }
 
     fn with_songs(root: PathBuf, songs: Vec<Song>) -> Search {
-        Search { query: String::new(), root, songs, walk: None, words: Vec::new(), found: Vec::new(), selected: 0, offset: 0, by_tags: false, marks: Default::default() }
+        Search {
+            query: String::new(),
+            root,
+            songs,
+            walk: None,
+            words: Vec::new(),
+            found: Vec::new(),
+            selected: 0,
+            offset: 0,
+            by_tags: false,
+            marks: Default::default(),
+        }
     }
 
     pub fn poll(&mut self) {
@@ -182,28 +189,21 @@ impl Search {
     }
 
     pub fn select(&mut self, i: usize, height: usize) {
-        let h = height.max(1);
         self.selected = i.min(self.found.len().saturating_sub(1));
-        if self.selected < self.offset {
-            self.offset = self.selected;
-        } else if self.selected >= self.offset + h {
-            self.offset = self.selected + 1 - h;
-        }
-        self.offset = self.offset.min(self.found.len().saturating_sub(h));
+        self.offset = scroll::to_show(self.selected, self.offset, height);
+        self.fit(height);
     }
 
     pub fn fit(&mut self, height: usize) {
-        self.offset = self.offset.min(self.found.len().saturating_sub(height.max(1)));
+        self.offset = self.offset.min(scroll::last_offset(self.found.len(), height));
     }
 
     pub fn step(&mut self, delta: isize, height: usize) {
-        let to = (self.selected as isize).saturating_add(delta).max(0) as usize;
-        self.select(to, height);
+        self.select(self.selected.saturating_add_signed(delta), height);
     }
 
     pub fn scroll(&mut self, delta: isize, height: usize) {
-        let max = self.found.len().saturating_sub(height.max(1));
-        self.offset = (self.offset as isize).saturating_add(delta).clamp(0, max as isize) as usize;
+        self.offset = scroll::by(delta, self.offset, self.found.len(), height);
     }
 
     pub fn playlist(&self) -> Option<(Vec<PathBuf>, usize)> {
@@ -218,13 +218,8 @@ impl Search {
             return t.trail.clone();
         }
         let below = song.path.strip_prefix(&self.root).ok().and_then(Path::parent);
-        let folders: Vec<String> =
-            below.into_iter().flat_map(Path::components).map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
-        if folders.is_empty() {
-            vec![self.root.file_name().unwrap_or(self.root.as_os_str()).to_string_lossy().into_owned()]
-        } else {
-            folders
-        }
+        let folders: Vec<String> = below.into_iter().flat_map(Path::components).map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+        if folders.is_empty() { vec![self.root.file_name().unwrap_or(self.root.as_os_str()).to_string_lossy().into_owned()] } else { folders }
     }
 }
 

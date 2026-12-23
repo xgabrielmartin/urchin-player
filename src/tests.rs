@@ -1,20 +1,31 @@
-#![allow(clippy::too_many_arguments, reason = "test drivers spell out every input")]
+#![expect(clippy::too_many_arguments)]
 
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use ratatui::backend::TestBackend;
-use ratatui::Terminal;
+use crate::app::{Action, App, MenuItem, NameFor, OpenMenu, Overlay, Target, View};
 use crate::settings::Visual;
-use crate::app::{Action, App, MenuItem, NameFor, OpenMenu, Overlay, Target};
 use crate::{theme, ui};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
 
 static LOCK: Mutex<()> = Mutex::new(());
 
 pub(crate) fn serial() -> MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[expect(unsafe_code)]
+pub(crate) fn set_env(name: &str, value: impl AsRef<OsStr>) {
+    unsafe { std::env::set_var(name, value) };
+}
+
+#[expect(unsafe_code)]
+pub(crate) fn clear_env(name: &str) {
+    unsafe { std::env::remove_var(name) };
 }
 
 pub(crate) fn write_wav(path: &Path, rate: u32, secs: f32) {
@@ -55,7 +66,7 @@ fn library() -> PathBuf {
     }
     fs::create_dir_all(root.join("Music/punk/crust")).unwrap();
     fs::write(root.join("Music/punk/notes.txt"), "not music").unwrap();
-    std::env::set_var("XDG_CONFIG_HOME", root.join("config"));
+    set_env("XDG_CONFIG_HOME", root.join("config"));
     root
 }
 
@@ -88,18 +99,18 @@ fn click_at(app: &mut App, x: u16, y: u16, button: MouseButton) {
 }
 
 fn rect_of(app: &App, pred: impl Fn(&Target) -> bool) -> ratatui::layout::Rect {
-    app.hits.iter().rev().find(|h| pred(&h.target)).map(|h| h.rect).expect("target on screen")
+    app.drawn.hits.iter().rev().find(|h| pred(&h.target)).map(|h| h.rect).expect("target on screen")
 }
 
 fn click(app: &mut App, pred: impl Fn(&Target) -> bool) {
-    let t = app.hits.iter().rev().find(|h| pred(&h.target)).map(|h| h.target.clone()).expect("target on screen");
+    let t = app.drawn.hits.iter().rev().find(|h| pred(&h.target)).map(|h| h.target.clone()).expect("target on screen");
     let r = rect_of(app, |x| *x == t);
     let is_row = !matches!(t, Target::Tick(_)) && crate::app::TickRow::of(&t).is_some();
     click_at(app, r.x + if is_row { 3 } else { 1 }, r.y, MouseButton::Left);
 }
 
 fn row_named(app: &App, col: usize, name: &str) -> usize {
-    app.levels[col].entries.iter().position(|e| e.name == name).unwrap()
+    app.folders.levels[col].entries.iter().position(|e| e.name == name).unwrap()
 }
 
 fn key(app: &mut App, code: KeyCode) {
@@ -127,13 +138,13 @@ fn mouse_browsing_menus_theme_and_open_dialog() {
     let mut app = App::new(Some(music.clone()));
     render(&mut app);
 
-    let names: Vec<_> = app.levels[0].entries.iter().map(|e| e.name.clone()).collect();
+    let names: Vec<_> = app.folders.levels[0].entries.iter().map(|e| e.name.clone()).collect();
     assert_eq!(names, ["ambient", "hip-hop", "jazz", "punk", "r&b", "rock", "techno"]);
 
     let punk = row_named(&app, 0, "punk");
     click(&mut app, |t| *t == Target::Row { col: 0, row: punk });
-    assert_eq!(app.levels.len(), 2);
-    assert_eq!(app.levels[1].dir, music.join("punk"));
+    assert_eq!(app.folders.levels.len(), 2);
+    assert_eq!(app.folders.levels[1].dir, music.join("punk"));
     render(&mut app);
 
     let hc = row_named(&app, 1, "hardcore");
@@ -144,18 +155,26 @@ fn mouse_browsing_menus_theme_and_open_dialog() {
     click(&mut app, |t| *t == Target::Row { col: 3, row: 0 });
     let screen = render(&mut app);
     assert!(screen.contains("01 - Filler"), "{screen}");
-    let panes: Vec<_> = app.hits.iter().filter_map(|h| match h.target { Target::Column(c) => Some(c), _ => None }).collect();
+    let panes: Vec<_> = app
+        .drawn
+        .hits
+        .iter()
+        .filter_map(|h| match h.target {
+            Target::Column(c) => Some(c),
+            _ => None,
+        })
+        .collect();
     assert_eq!(panes, [3, 4], "{screen}");
     assert!(!screen.contains("crust") && !screen.contains("techno"), "{screen}");
-    let tracks: Vec<_> = app.levels[4].entries.iter().map(|e| e.name.clone()).collect();
+    let tracks: Vec<_> = app.folders.levels[4].entries.iter().map(|e| e.name.clone()).collect();
     assert_eq!(tracks[1], "02 - I Don't Wanna Hear It.wav");
     assert_eq!(tracks[2], "10 - Seeing Red.wav");
 
     click(&mut app, |t| *t == Target::Crumb(music.join("punk")));
-    assert_eq!(app.levels[app.focus].dir, music.join("punk"));
+    assert_eq!(app.folders.levels[app.folders.focus].dir, music.join("punk"));
     render(&mut app);
 
-    let focus = app.focus;
+    let focus = app.folders.focus;
     let r = rect_of(&app, |t| *t == Target::Column(focus));
     app.on_mouse(MouseEvent { kind: MouseEventKind::ScrollDown, column: r.x + 2, row: r.y + 2, modifiers: KeyModifiers::NONE });
 
@@ -180,7 +199,7 @@ fn mouse_browsing_menus_theme_and_open_dialog() {
     render(&mut app);
     click(&mut app, |t| *t == Target::OpenButton(crate::app::OpenButton::Open));
     assert!(app.overlay.is_none());
-    assert_eq!(app.levels[app.focus].dir, music.join("techno"));
+    assert_eq!(app.folders.levels[app.folders.focus].dir, music.join("techno"));
     assert_eq!(app.settings.recent.first(), Some(&music.join("techno")));
     render(&mut app);
 
@@ -232,8 +251,7 @@ fn every_theme_loads() {
 
 fn rms_through(curve: &crate::eq::Curve, freq: f32) -> f32 {
     let rate = 48_000u32;
-    let mut proc = crate::eq::Processor::new(rate);
-    proc.set_curve(curve);
+    let mut proc = crate::eq::Processor::new(crate::eq::Filter::compile(curve, rate));
     let mut sum = 0.0f64;
     let n = rate as usize;
     for i in 0..n {
@@ -285,7 +303,7 @@ fn equalizer_remembers_each_song_automatically() {
     render(&mut app);
 
     let r = rect_of(&app, |t| *t == Target::EqBand(6));
-    let top = app.eq_rect.y;
+    let top = app.drawn.eq.y;
     click_at(&mut app, r.x + 1, top, MouseButton::Left);
     assert_eq!(app.eq_store.lock().unwrap().get(&song_a).gains[5], 20.0);
 
@@ -333,7 +351,9 @@ fn formats() {
                 while let Some(chunk) = src.next() {
                     frames += chunk.len() / 2;
                     peak = chunk.iter().fold(peak, |p, s| p.max(s.abs()));
-                    if frames > 48_000 * 30 { break; }
+                    if frames > 48_000 * 30 {
+                        break;
+                    }
                 }
                 println!("{name:<22} {listed} PLAYS {:.2}s peak {peak:.3}", frames as f64 / 48_000.0);
             }
@@ -394,10 +414,10 @@ fn decode_report() {
             l.clear();
             r.clear();
             let more = o.backend.read(&mut l, &mut r);
-            if lead.is_none() {
-                if let Some(i) = l.iter().zip(&r).position(|(a, b)| a.abs() > 1e-4 || b.abs() > 1e-4) {
-                    lead = Some(frames + i);
-                }
+            if lead.is_none()
+                && let Some(i) = l.iter().zip(&r).position(|(a, b)| a.abs() > 1e-4 || b.abs() > 1e-4)
+            {
+                lead = Some(frames + i);
             }
             hash(&mut h, &l, &r);
             frames += l.len();
@@ -417,12 +437,7 @@ fn decode_report() {
             let flat = name.to_string_lossy().replace('/', "__");
             fs::write(Path::new(&dir).join(format!("{flat}.f32")), bytes).unwrap();
         }
-        let _ = writeln!(
-            report,
-            "   decoded {frames} frames ({:.6} s), first sound at frame {:?}, samples {h:016x}",
-            frames as f64 / o.rate as f64,
-            lead
-        );
+        let _ = writeln!(report, "   decoded {frames} frames ({:.6} s), first sound at frame {:?}, samples {h:016x}", frames as f64 / o.rate as f64, lead);
         let _ = writeln!(report, "   fingerprint {:?}", crate::fingerprint::of(f));
         for at in [1.0, o.duration * 0.5, (o.duration - 2.0).max(0.0)] {
             let mut o = crate::decode::open(f).unwrap();
@@ -479,7 +494,7 @@ fn a_title_too_long_for_its_slot_crawls_slowly_right_to_left() {
 
 #[test]
 fn vlc_presets_per_song_and_tweaks_are_kept() {
-    use crate::eq::{preset_curve, preset_name, Store, PRESET_COUNT};
+    use crate::eq::{PRESET_COUNT, Store, preset_curve, preset_name};
     let _g = serial();
     let root = library();
     let album = root.join("Music/punk/hardcore/Minor Threat/Complete Discography");
@@ -594,14 +609,13 @@ fn equalizer_works_from_the_keyboard_without_arrow_keys() {
     assert!(app.overlay.is_none());
 }
 
+#[cfg(unix)]
+#[expect(unsafe_code)]
 fn peak_rss_mb() -> f64 {
     if let Ok(status) = fs::read_to_string("/proc/self/status") {
-        let kb = status
-            .lines()
-            .find_map(|l| l.strip_prefix("VmHWM:"))
-            .and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<f64>().ok());
-        if let Some(kb) = kb {
-            return kb / 1024.0;
+        let kb = |field: &str| -> Option<f64> { status.lines().find_map(|l| l.strip_prefix(field))?.trim_end_matches("kB").trim().parse().ok() };
+        if let (Some(peak), Some(program)) = (kb("VmHWM:"), kb("RssFile:")) {
+            return (peak - program) / 1024.0;
         }
     }
     let mut u: libc::rusage = unsafe { std::mem::zeroed() };
@@ -610,11 +624,12 @@ fn peak_rss_mb() -> f64 {
     if cfg!(target_os = "macos") { raw / 1_048_576.0 } else { raw / 1024.0 }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_os = "linux")]
+const MEMORY_BUDGET_MB: f64 = 35.0;
+#[cfg(all(unix, not(target_os = "linux")))]
 const MEMORY_BUDGET_MB: f64 = 60.0;
-#[cfg(not(target_os = "macos"))]
-const MEMORY_BUDGET_MB: f64 = 50.0;
 
+#[cfg(unix)]
 #[test]
 #[ignore]
 fn memory_probe() {
@@ -644,7 +659,7 @@ fn memory_probe() {
             f
         })
         .collect();
-    std::env::set_var("XDG_CONFIG_HOME", root.join("config"));
+    set_env("XDG_CONFIG_HOME", root.join("config"));
 
     let mut app = App::new(Some(music.clone()));
     render(&mut app);
@@ -671,6 +686,7 @@ fn memory_probe() {
     let _ = fs::remove_dir_all(&root);
 }
 
+#[cfg(unix)]
 #[test]
 fn memory_stays_within_budget() {
     let out = std::process::Command::new(std::env::current_exe().unwrap())
@@ -700,11 +716,11 @@ fn one_pane_thirteen_seconds_into_a_song_then_back_to_two() {
 
     app.navigate_to(&album);
     render(&mut app);
-    let row = app.levels[app.focus].entries.iter().position(|e| e.path == song).unwrap();
-    let col = app.focus;
+    let row = app.folders.levels[app.folders.focus].entries.iter().position(|e| e.path == song).unwrap();
+    let col = app.folders.focus;
     click(&mut app, |t| *t == Target::Row { col, row });
     click(&mut app, |t| *t == Target::Row { col, row });
-    let panes = |app: &App| app.hits.iter().filter(|h| matches!(h.target, Target::Column(_))).count();
+    let panes = |app: &App| app.drawn.hits.iter().filter(|h| matches!(h.target, Target::Column(_))).count();
 
     app.status.plays = app.engine.plays_sent();
     app.status.state = crate::audio::State::Playing;
@@ -718,7 +734,7 @@ fn one_pane_thirteen_seconds_into_a_song_then_back_to_two() {
     app.status.position = 13.0;
     app.check_solo();
     let screen = render(&mut app);
-    assert!(app.solo);
+    assert!(app.solo.on);
     assert_eq!(panes(&app), 1, "{screen}");
     assert_eq!(app.current_dir(), album);
     assert_eq!(app.selected_entry().map(|e| e.path.clone()), Some(song));
@@ -726,40 +742,40 @@ fn one_pane_thirteen_seconds_into_a_song_then_back_to_two() {
 
     key(&mut app, KeyCode::Char('n'));
     key(&mut app, KeyCode::Char('+'));
-    assert!(app.solo);
+    assert!(app.solo.on);
     app.status.position = 30.0;
     app.check_solo();
 
     for code in [KeyCode::Char('j'), KeyCode::Down, KeyCode::Char('k'), KeyCode::Up, KeyCode::PageDown, KeyCode::End, KeyCode::Home] {
         app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
         render(&mut app);
-        assert!(app.solo, "{code:?} left the one-pane view");
+        assert!(app.solo.on, "{code:?} left the one-pane view");
         assert_eq!(panes(&app), 1);
     }
 
     app.on_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
     render(&mut app);
-    assert!(!app.solo);
+    assert!(!app.solo.on);
     assert_eq!(panes(&app), 2);
 
-    app.solo = true;
+    app.solo.on = true;
     render(&mut app);
     click(&mut app, |t| *t == Target::Back);
-    assert!(!app.solo);
+    assert!(!app.solo.on);
 
     app.navigate_to(&album);
     render(&mut app);
-    let col = app.focus;
+    let col = app.folders.focus;
     click(&mut app, |t| *t == Target::Row { col, row: 0 });
     click(&mut app, |t| *t == Target::Row { col, row: 0 });
     app.status.position = 95.0;
     app.check_solo();
     render(&mut app);
-    assert!(!app.solo, "switched to one pane straight after picking a new song");
+    assert!(!app.solo.on, "switched to one pane straight after picking a new song");
     app.status.plays = app.engine.plays_sent();
     app.status.position = 13.2;
     app.check_solo();
-    assert!(app.solo);
+    assert!(app.solo.on);
 }
 
 #[test]
@@ -774,28 +790,28 @@ fn browsing_away_before_one_pane_kicks_in_waits_thirty_seconds() {
     render(&mut app);
     app.navigate_to(&album);
     render(&mut app);
-    let row = app.levels[app.focus].entries.iter().position(|e| e.path == song).unwrap();
-    let col = app.focus;
+    let row = app.folders.levels[app.folders.focus].entries.iter().position(|e| e.path == song).unwrap();
+    let col = app.folders.focus;
     click(&mut app, |t| *t == Target::Row { col, row });
     click(&mut app, |t| *t == Target::Row { col, row });
     app.status.plays = app.engine.plays_sent();
     app.status.state = crate::audio::State::Playing;
-    app.status.queue = std::sync::Arc::new(vec![album.join("01 - Filler.wav"), song.clone()]);
+    app.status.queue = std::sync::Arc::new(vec![album.join("01 - Filler.wav"), song]);
     app.status.index = 1;
     app.status.position = 1.0;
     app.check_solo();
-    assert!(!app.solo);
+    assert!(!app.solo.on);
     key(&mut app, KeyCode::Left);
     app.check_solo();
     app.status.position = 6.0;
     app.check_solo();
-    assert!(!app.solo, "pulled back to the playing folder while browsing");
+    assert!(!app.solo.on, "pulled back to the playing folder while browsing");
     app.status.position = 30.0;
     app.check_solo();
-    assert!(!app.solo, "came back before 30 s");
+    assert!(!app.solo.on, "came back before 30 s");
     app.status.position = 31.0;
     app.check_solo();
-    assert!(app.solo);
+    assert!(app.solo.on);
     assert_eq!(app.current_dir(), album);
 }
 
@@ -811,8 +827,8 @@ fn one_pane_comes_back_thirty_seconds_after_you_navigate_away_from_the_same_song
     render(&mut app);
     app.navigate_to(&album);
     render(&mut app);
-    let row = app.levels[app.focus].entries.iter().position(|e| e.path == song).unwrap();
-    let col = app.focus;
+    let row = app.folders.levels[app.folders.focus].entries.iter().position(|e| e.path == song).unwrap();
+    let col = app.folders.focus;
     click(&mut app, |t| *t == Target::Row { col, row });
     click(&mut app, |t| *t == Target::Row { col, row });
     app.status.plays = app.engine.plays_sent();
@@ -821,7 +837,7 @@ fn one_pane_comes_back_thirty_seconds_after_you_navigate_away_from_the_same_song
     app.status.index = 1;
     app.status.position = 13.0;
     app.check_solo();
-    assert!(app.solo);
+    assert!(app.solo.on);
     let toolbar_shown = |app: &mut App| {
         render(app);
         !app.toolbar_hidden()
@@ -832,39 +848,39 @@ fn one_pane_comes_back_thirty_seconds_after_you_navigate_away_from_the_same_song
     app.check_solo();
     key(&mut app, KeyCode::Left);
     app.check_solo();
-    assert!(!app.solo);
+    assert!(!app.solo.on);
     assert!(toolbar_shown(&mut app));
 
     app.status.position = 69.0;
     app.check_solo();
-    assert!(!app.solo, "came back before 30 s");
+    assert!(!app.solo.on, "came back before 30 s");
 
     key(&mut app, KeyCode::Down);
     app.status.position = 98.0;
     app.check_solo();
-    assert!(!app.solo, "the key press didn't restart the wait");
+    assert!(!app.solo.on, "the key press didn't restart the wait");
 
     app.status.position = 99.0;
     app.check_solo();
-    assert!(app.solo);
+    assert!(app.solo.on);
     assert_eq!(app.current_dir(), album);
-    assert_eq!(app.selected_entry().map(|e| e.path.clone()), Some(song.clone()));
+    assert_eq!(app.selected_entry().map(|e| e.path.clone()), Some(song));
     assert!(!toolbar_shown(&mut app));
 
     key(&mut app, KeyCode::Left);
     app.check_solo();
-    assert!(!app.solo);
+    assert!(!app.solo.on);
     app.status.position = 129.0;
     app.check_solo();
-    assert!(app.solo);
+    assert!(app.solo.on);
 
     key(&mut app, KeyCode::Left);
     app.check_solo();
-    assert!(!app.solo);
+    assert!(!app.solo.on);
     app.status.plays += 1;
     app.status.position = 200.0;
     app.check_solo();
-    assert!(!app.solo, "a restarted song isn't the same play");
+    assert!(!app.solo.on, "a restarted song isn't the same play");
 
     app.status.plays -= 1;
     app.status.position = 10.0;
@@ -874,13 +890,13 @@ fn one_pane_comes_back_thirty_seconds_after_you_navigate_away_from_the_same_song
     app.status.index = 0;
     app.status.position = 100.0;
     app.check_solo();
-    assert!(!app.solo, "a different song isn't the one you left");
+    assert!(!app.solo.on, "a different song isn't the one you left");
 
     app.status.index = 1;
     app.status.state = crate::audio::State::Paused;
     app.status.position = 300.0;
     app.check_solo();
-    assert!(!app.solo);
+    assert!(!app.solo.on);
 }
 
 #[test]
@@ -927,7 +943,7 @@ fn the_path_bar_arrows_climb_out_of_the_root_like_left_does() {
     click(&mut app, |t| *t == Target::Forward);
     assert_eq!(app.current_dir(), deep, "▶ should come back down to where ◀ started");
 
-    let mut keyed = App::new(Some(music.clone()));
+    let mut keyed = App::new(Some(music));
     keyed.navigate_to(&deep);
     render(&mut keyed);
     while keyed.key_focus != Some(Target::Back) {
@@ -950,6 +966,7 @@ fn the_crumbs_leading_ellipsis_jumps_to_the_folder_it_hides() {
     assert!(screen.contains("… ›"), "the path should be truncated at this width\n{screen}");
 
     let (r, target) = app
+        .drawn
         .hits
         .iter()
         .find(|h| h.rect.x == 6 && matches!(h.target, Target::Crumb(_)))
@@ -977,7 +994,7 @@ fn standard_and_flipped_views() {
     let _g = serial();
     let root = library();
     let mut app = App::new(Some(root.join("Music")));
-    let y_of = |app: &App, t: Target| app.hits.iter().find(|h| h.target == t).map(|h| h.rect.y).unwrap();
+    let y_of = |app: &App, t: Target| app.drawn.hits.iter().find(|h| h.target == t).map(|h| h.rect.y).unwrap();
 
     assert!(!app.settings.flipped);
     let screen = render(&mut app);
@@ -1005,7 +1022,7 @@ fn standard_and_flipped_views() {
 
 #[test]
 fn presets_are_alphabetical_and_never_clip() {
-    use crate::eq::{preset_curve, preset_name, preset_order, Processor, PRESET_COUNT};
+    use crate::eq::{Filter, PRESET_COUNT, Processor, preset_curve, preset_name, preset_order};
     let names: Vec<&str> = preset_order().into_iter().map(preset_name).collect();
     let mut sorted = names.clone();
     sorted.sort_by_key(|n| n.to_lowercase());
@@ -1021,8 +1038,7 @@ fn presets_are_alphabetical_and_never_clip() {
 
     let rate = 48_000u32;
     for id in 0..PRESET_COUNT {
-        let mut p = Processor::new(rate);
-        p.set_curve(&preset_curve(id));
+        let mut p = Processor::new(Filter::compile(&preset_curve(id), rate));
         let mut peak = 0.0f32;
         let n = rate as usize * 4;
         for i in 0..n {
@@ -1037,9 +1053,8 @@ fn presets_are_alphabetical_and_never_clip() {
         assert!(peak <= 1.02, "{} peaks at {peak:.3} (clips)", preset_name(id));
     }
     let metal = (0..PRESET_COUNT).find(|&i| preset_name(i) == "Metal").unwrap();
-    let mut p = Processor::new(rate);
-    p.set_curve(&preset_curve(metal));
-    assert!(p.peak_db() > 14.0, "combined peak {:.1} dB", p.peak_db());
+    let peak = Filter::compile(&preset_curve(metal), rate).peak_db(rate as f32);
+    assert!(peak > 14.0, "combined peak {peak:.1} dB");
 }
 
 fn noise_at(t: f32) -> f32 {
@@ -1055,10 +1070,7 @@ fn synth_music(t: f32) -> f32 {
     let beat = t % 0.5;
     let kick = 0.55 * (-beat * 12.0).exp() * (TAU * (50.0 * beat + 70.0 / 18.0 * (1.0 - (-18.0 * beat).exp()))).sin();
     let bass: f32 = (1..5).map(|k| 0.14 / k as f32 * (TAU * 55.0 * k as f32 * t).sin()).sum();
-    let chord: f32 = [220.0f32, 277.2, 329.6]
-        .iter()
-        .flat_map(|&f| (1..4).map(move |k| 0.05 / k as f32 * (TAU * f * k as f32 * t).sin()))
-        .sum();
+    let chord: f32 = [220.0f32, 277.2, 329.6].iter().flat_map(|&f| (1..4).map(move |k| 0.05 / k as f32 * (TAU * f * k as f32 * t).sin())).sum();
     let vib = 880.0 + 6.0 * (TAU * 5.0 * t).sin();
     let lead = 0.05 * (TAU * vib * t).sin() + 0.03 * (TAU * 2.0 * vib * t).sin() + 0.02 * (TAU * 3.0 * vib * t).sin();
     let hat_t = t % 0.25;
@@ -1100,10 +1112,10 @@ fn analyzer_finds_bass_mids_and_treble_where_they_belong() {
     tap.set_rate(48_000);
     let mut clock = std::time::Instant::now();
     let tone = |f: f32| move |t: f32| 0.3 * (TAU * f * t).sin();
-    let tallest = |lit: &[u16]| lit.iter().enumerate().max_by_key(|(_, &v)| v).map(|(i, _)| i).unwrap();
+    let tallest = |lit: &[u16]| lit.iter().enumerate().max_by_key(|&(_, &v)| v).map(|(i, _)| i).unwrap();
 
     for (freq, expect_col) in [(60.0f32, 0.15f32), (1000.0, 0.55), (8000.0, 0.88)] {
-        let mut an = Analyzer::new();
+        let mut an = Analyzer::default();
         let lit = run_analyzer(&mut an, &tap, 32, 10, 0.0, 0.6, tone(freq), &mut clock);
         let col = tallest(&lit) as f32 / 32.0;
         assert!((col - expect_col).abs() < 0.12, "{freq} Hz peaked at column {col:.2} of the width, expected ~{expect_col}: {lit:?}");
@@ -1119,7 +1131,7 @@ fn analyzer_rises_fast_falls_smoothly_and_goes_dark_in_silence() {
     use crate::spectrum::{Analyzer, Tap};
     use std::f32::consts::TAU;
     let tap = Tap::new();
-    let mut an = Analyzer::new();
+    let mut an = Analyzer::default();
     let mut clock = std::time::Instant::now();
     let tone = |t: f32| 0.5 * (TAU * 250.0 * t).sin();
     let lit = run_analyzer(&mut an, &tap, 32, 10, 0.0, 0.1, tone, &mut clock);
@@ -1143,11 +1155,9 @@ fn analyzer_rises_fast_falls_smoothly_and_goes_dark_in_silence() {
 fn analyzer_holds_steady_on_a_steady_sound() {
     use crate::spectrum::{Analyzer, Tap};
     let tap = Tap::new();
-    let mut an = Analyzer::new();
+    let mut an = Analyzer::default();
     let mut clock = std::time::Instant::now();
-    let steady = |t: f32| {
-        0.2 * (std::f32::consts::TAU * 440.0 * t).sin() + 0.1 * (std::f32::consts::TAU * 3000.0 * t).sin() + 0.02 * noise_at(t)
-    };
+    let steady = |t: f32| 0.2 * (std::f32::consts::TAU * 440.0 * t).sin() + 0.1 * (std::f32::consts::TAU * 3000.0 * t).sin() + 0.02 * noise_at(t);
     run_analyzer(&mut an, &tap, 32, 10, 0.0, 1.0, steady, &mut clock);
     let mut history: Vec<Vec<u16>> = vec![an.update(&tap, 32, 10, clock).to_vec()];
     for k in 0..120 {
@@ -1172,7 +1182,7 @@ fn analyzer_holds_steady_on_a_steady_sound() {
 fn analyzer_shows_music_across_the_range() {
     use crate::spectrum::{Analyzer, Tap};
     let tap = Tap::new();
-    let mut an = Analyzer::new();
+    let mut an = Analyzer::default();
     let mut clock = std::time::Instant::now();
     let lit = run_analyzer(&mut an, &tap, 32, 10, 0.0, 1.3, synth_music, &mut clock);
     println!("{lit:?}");
@@ -1189,11 +1199,9 @@ fn analyzer_sits_next_to_the_playback_panel_in_both_views() {
     let root = library();
     let mut app = App::new(Some(root.join("Music")));
     assert!(app.settings.analyzer, "on by default");
-    let seek_y = |app: &App| app.hits.iter().find(|h| h.target == Target::Seek).unwrap().rect.y;
-    let pane_y = |app: &App| app.hits.iter().find(|h| matches!(h.target, Target::Column(_))).unwrap().rect.y;
-    let rows_with_segments = |screen: &str| -> Vec<usize> {
-        screen.lines().enumerate().filter(|(_, l)| l.contains("▆▆ ▆▆")).map(|(i, _)| i).collect()
-    };
+    let seek_y = |app: &App| app.drawn.hits.iter().find(|h| h.target == Target::Seek).unwrap().rect.y;
+    let pane_y = |app: &App| app.drawn.hits.iter().find(|h| matches!(h.target, Target::Column(_))).unwrap().rect.y;
+    let rows_with_segments = |screen: &str| -> Vec<usize> { screen.lines().enumerate().filter(|(_, l)| l.contains("▆▆ ▆▆")).map(|(i, _)| i).collect() };
 
     let screen = render(&mut app);
     let rows = rows_with_segments(&screen);
@@ -1271,11 +1279,11 @@ fn analyzer_preview() {
         app.navigate_to(&album);
         let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
         term.draw(|f| ui::draw(f, &mut app)).unwrap();
-        let tap = app.tap.clone();
+        let tap = app.viz.tap.clone();
         let mut clock = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let cols = 39;
         let rows = crate::ui::analyzer_rows(40, flipped) - 1;
-        run_analyzer(app.visuals.spectrum(), &tap, cols, rows, 0.0, 1.3, |t| (synth_music(t) * 2.2).clamp(-1.0, 1.0), &mut clock);
+        run_analyzer(app.viz.visuals.spectrum(), &tap, cols, rows, 0.0, 1.3, |t| (synth_music(t) * 2.2).clamp(-1.0, 1.0), &mut clock);
         term.draw(|f| ui::draw(f, &mut app)).unwrap();
         let buf = term.backend().buffer().clone();
         let mut out = String::new();
@@ -1296,7 +1304,7 @@ fn analyzer_preview() {
 
 #[test]
 fn analyzer_works_with_every_theme() {
-    use crate::theme::{contrast_of, luminance_of, Shade, THEMES};
+    use crate::theme::{Shade, THEMES, contrast_of, luminance_of};
     for t in THEMES {
         let a = t.palette().analyzer;
         assert!(luminance_of(a.glass) <= 0.03, "{}: display window not dark", t.name);
@@ -1315,7 +1323,7 @@ fn analyzer_works_with_every_theme() {
 
 #[test]
 fn a_preset_picked_for_one_song_applies_to_its_folder_only() {
-    use crate::eq::{preset_curve, preset_name, Source, Store, PRESET_COUNT};
+    use crate::eq::{PRESET_COUNT, Source, Store, preset_curve, preset_name};
     let _g = serial();
     let root = library();
     let rnb = root.join("Music/r&b");
@@ -1352,7 +1360,7 @@ fn a_preset_picked_for_one_song_applies_to_its_folder_only() {
     assert_eq!(source(&app, &c), Source::Own);
 
     play(&mut app, &a);
-    app.run(Action::EqPreset(rnb_id));
+    app.run(Action::EqPreset(rnb_id as u8));
     assert_eq!(curve(&app, &a), preset_curve(rnb_id));
     for s in [&b, &f] {
         assert_eq!(source(&app, s), Source::Folder(rnb_id as u8));
@@ -1372,7 +1380,7 @@ fn a_preset_picked_for_one_song_applies_to_its_folder_only() {
     assert_eq!(source(&app, &f), Source::Folder(rnb_id as u8));
 
     play(&mut app, &f);
-    app.run(Action::EqPreset(hiphop_id));
+    app.run(Action::EqPreset(hiphop_id as u8));
     assert_eq!(curve(&app, &a), preset_curve(rnb_id));
     assert_eq!(curve(&app, &b).label(), "R&B (customized)");
     assert_eq!(curve(&app, &c), c_own);
@@ -1390,7 +1398,7 @@ fn a_preset_picked_for_one_song_applies_to_its_folder_only() {
     assert_eq!(store.source(&d), Source::None);
 
     play(&mut app, &f);
-    app.run(Action::EqPreset(flat_id));
+    app.run(Action::EqPreset(flat_id as u8));
     assert_eq!(source(&app, &a), Source::None);
     assert!(curve(&app, &a).is_flat());
     assert_eq!(curve(&app, &c), c_own);
@@ -1492,7 +1500,7 @@ fn analyzer_labels_sit_under_their_bars_at_every_width() {
 
 #[test]
 fn analyzer_bars_follow_the_theme() {
-    use crate::theme::{contrast_of, Shade, THEMES};
+    use crate::theme::{Shade, THEMES, contrast_of};
     let _g = serial();
     let mut distinct = std::collections::HashSet::new();
     for t in THEMES {
@@ -1531,9 +1539,9 @@ fn analyzer_bars_get_a_darker_tip_wherever_they_reach() {
         let colors = app.palette().analyzer;
         let (w, h) = (120u16, 40u16);
         let segs = crate::ui::analyzer_rows(h, false) - 1;
-        let tap = app.tap.clone();
+        let tap = app.viz.tap.clone();
         let mut clock = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        run_analyzer(app.visuals.spectrum(), &tap, 39, segs, 0.0, 1.0, |t| (synth_music(t) * 2.0).clamp(-1.0, 1.0), &mut clock);
+        run_analyzer(app.viz.visuals.spectrum(), &tap, 39, segs, 0.0, 1.0, |t| (synth_music(t) * 2.0).clamp(-1.0, 1.0), &mut clock);
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
         term.draw(|f| ui::draw(f, &mut app)).unwrap();
         let buf = term.backend().buffer().clone();
@@ -1564,11 +1572,7 @@ fn layout_fills_the_window_in_both_views() {
             for h in 11u16..=80 {
                 let area = Rect { x: 0, y: 0, width: 100, height: h };
                 let l = Layout::new(area, flipped, analyzer);
-                let parts = if flipped {
-                    vec![l.toolbar, l.folders, l.analyzer, l.transport]
-                } else {
-                    vec![l.transport, l.analyzer, l.folders, l.toolbar]
-                };
+                let parts = if flipped { vec![l.toolbar, l.folders, l.analyzer, l.transport] } else { vec![l.transport, l.analyzer, l.folders, l.toolbar] };
                 let mut y = 1;
                 for r in &parts {
                     assert_eq!(r.y, y, "{h} rows, flipped {flipped}: {parts:?}");
@@ -2208,7 +2212,7 @@ fn playing_an_empty_folder_does_not_arm_the_one_pane_view_for_the_song_already_p
     app.status.position = 60.0;
     app.status.queue = std::sync::Arc::new(vec![music.join("punk/hardcore/Minor Threat/Complete Discography/01 - Filler.wav")]);
     app.check_solo();
-    assert!(!app.solo, "nothing was started, so there is nothing to switch to");
+    assert!(!app.solo.on, "nothing was started, so there is nothing to switch to");
 }
 
 #[test]
@@ -2223,7 +2227,7 @@ fn real_output_stays_paused_after_the_device_is_lost_until_play() {
     fs::create_dir_all(&dir).unwrap();
     let song = dir.join("long.wav");
     write_wav(&song, 44_100, 30.0);
-    std::env::set_var("XDG_CONFIG_HOME", dir.join("config"));
+    set_env("XDG_CONFIG_HOME", dir.join("config"));
     let engine = Engine::start(0.0, Arc::new(StdMutex::new(crate::eq::Store::default())), false);
     engine.play(vec![song], 0);
 
@@ -2282,7 +2286,7 @@ fn real_output_is_closed_when_idle_and_opened_again_by_the_next_play() {
     fs::create_dir_all(&dir).unwrap();
     let song = dir.join("short.wav");
     write_wav(&song, 44_100, 1.0);
-    std::env::set_var("XDG_CONFIG_HOME", dir.join("config"));
+    set_env("XDG_CONFIG_HOME", dir.join("config"));
     let engine = Engine::start(0.0, Arc::new(StdMutex::new(crate::eq::Store::default())), false);
     engine.release_idle_output_after_for_test(Duration::from_millis(300));
 
@@ -2310,9 +2314,15 @@ fn real_output_is_closed_when_idle_and_opened_again_by_the_next_play() {
     std::thread::sleep(Duration::from_millis(1200));
     assert_eq!(engine.outputs_opened_for_test(), opened);
 
-    engine.play(vec![song], 0);
+    engine.play(vec![song.clone()], 0);
     until(5, "sound after the output was closed", &|s| s.state == State::Playing && s.position >= 0.3);
     assert_eq!(engine.outputs_opened_for_test(), opened + 1, "the output had been closed, so Play opened one");
+    until(10, "the song to end again", &|s| s.state == State::Stopped);
+
+    std::thread::sleep(Duration::from_millis(1200));
+    engine.enqueue(vec![song], false);
+    until(5, "a song added while nothing plays to start", &|s| s.state == State::Playing && s.position >= 0.3);
+    assert_eq!(engine.outputs_opened_for_test(), opened + 2);
     engine.stop_now();
     let _ = fs::remove_dir_all(&dir);
 }
@@ -2351,7 +2361,7 @@ fn the_screen_redraws_calmly_while_nothing_moves_and_soon_after_a_command() {
 
 fn slider_cells(app: &mut App, window: u16) -> Vec<ratatui::buffer::Cell> {
     let buf = draw_at(app, window, 30);
-    let r = app.volume_rect;
+    let r = app.drawn.volume;
     (r.x..r.x + r.width).map(|x| buf[(x, r.y)].clone()).collect()
 }
 
@@ -2395,7 +2405,7 @@ fn the_volume_slider_has_a_tick_at_every_five_percent_in_every_window() {
     let pal = app.palette();
     app.engine.set_volume(0.5);
     let buf = draw_at(&mut app, 120, 30);
-    let r = app.volume_rect;
+    let r = app.drawn.volume;
     let at = |i: u16| buf[(r.x + i, r.y)].clone();
     assert!((0..20).all(|i| matches!(at(i).symbol(), " " | "▏")), "no block characters in the fill");
     assert!((0..19).all(|i| at(i).bg == pal.accent), "the fill is the accent all the way");
@@ -2432,7 +2442,7 @@ fn the_volume_slider_has_a_tick_at_every_five_percent_in_every_window() {
 
     app.engine.set_volume(0.0);
     draw_at(&mut app, 120, 30);
-    let r = app.volume_rect;
+    let r = app.drawn.volume;
     assert_eq!(r.width, 40);
     click_at(&mut app, r.x + 19, r.y, MouseButton::Left);
     assert_eq!(volume_percent(&app), 50);
@@ -2445,7 +2455,7 @@ fn the_volume_slider_has_a_tick_at_every_five_percent_in_every_window() {
     click_at(&mut app, r.x - 2, r.y, MouseButton::Left);
     assert_eq!(volume_percent(&app), 0);
     draw_at(&mut app, 80, 30);
-    let r = app.volume_rect;
+    let r = app.drawn.volume;
     assert_eq!(r.width, 20);
     click_at(&mut app, r.x + 9, r.y, MouseButton::Left);
     assert_eq!(volume_percent(&app), 50);
@@ -2521,7 +2531,7 @@ fn only_the_leading_bar_of_the_volume_slider_is_brighter() {
 
 #[test]
 fn the_volume_sliders_leading_bar_stands_out_in_every_theme() {
-    use crate::theme::{contrast_of, luminance_of, THEMES};
+    use crate::theme::{THEMES, contrast_of, luminance_of};
     let _g = serial();
     for t in THEMES {
         let p = t.palette();
@@ -2548,7 +2558,7 @@ fn the_song_title_gives_way_to_the_slider_not_the_other_way_round() {
     app.engine.set_volume(0.5);
     for window in [60u16, 80, 90, 100, 102, 103, 120, 160] {
         let screen = render_at(&mut app, window, 30);
-        let bar = app.volume_rect;
+        let bar = app.drawn.volume;
         assert_eq!(bar.width, if window >= 103 { 40 } else { 20 }, "{window} columns");
         assert!(screen.contains("vol"), "{window} columns:\n{screen}");
         assert!(screen.contains(" 50%"), "{window} columns:\n{screen}");
@@ -2575,8 +2585,8 @@ fn the_one_pane_view_holds_in_a_folder_that_has_subfolders() {
     render(&mut app);
     app.navigate_to(&album);
     render(&mut app);
-    let row = app.levels[app.focus].entries.iter().position(|e| e.path == song).unwrap();
-    let col = app.focus;
+    let row = app.folders.levels[app.folders.focus].entries.iter().position(|e| e.path == song).unwrap();
+    let col = app.folders.focus;
     click(&mut app, |t| *t == Target::Row { col, row });
     click(&mut app, |t| *t == Target::Row { col, row });
     app.status.plays = app.engine.plays_sent();
@@ -2585,23 +2595,35 @@ fn the_one_pane_view_holds_in_a_folder_that_has_subfolders() {
     app.status.index = 1;
     app.status.position = 13.5;
     app.check_solo();
-    let panes = |app: &App| app.hits.iter().filter(|h| matches!(h.target, Target::Column(_))).count();
+    let panes = |app: &App| app.drawn.hits.iter().filter(|h| matches!(h.target, Target::Column(_))).count();
     let screen = render(&mut app);
-    assert!(app.solo, "{screen}");
+    assert!(app.solo.on, "{screen}");
     assert_eq!(panes(&app), 1);
 
     let mut landed_on_a_folder = false;
     let keys = [
-        KeyCode::Home, KeyCode::Down, KeyCode::Down, KeyCode::Down, KeyCode::Up, KeyCode::Up, KeyCode::Up, KeyCode::End,
-        KeyCode::Up, KeyCode::PageUp, KeyCode::PageDown, KeyCode::Char('k'), KeyCode::Char('j'), KeyCode::Home,
+        KeyCode::Home,
+        KeyCode::Down,
+        KeyCode::Down,
+        KeyCode::Down,
+        KeyCode::Up,
+        KeyCode::Up,
+        KeyCode::Up,
+        KeyCode::End,
+        KeyCode::Up,
+        KeyCode::PageUp,
+        KeyCode::PageDown,
+        KeyCode::Char('k'),
+        KeyCode::Char('j'),
+        KeyCode::Home,
     ];
     for code in keys {
         key(&mut app, code);
         let screen = render(&mut app);
         landed_on_a_folder |= app.selected_entry().is_some_and(|e| e.kind == crate::fsx::Kind::Folder);
-        assert!(app.solo, "{code:?} left the one-pane view:\n{screen}");
+        assert!(app.solo.on, "{code:?} left the one-pane view:\n{screen}");
         assert_eq!(panes(&app), 1, "{code:?} showed two panes:\n{screen}");
-        assert_eq!(app.levels[app.focus].dir, album, "{code:?}");
+        assert_eq!(app.folders.levels[app.folders.focus].dir, album, "{code:?}");
         assert!(screen.contains("Complete Discography"), "{code:?}:\n{screen}");
         assert!(screen.contains("Bonus Disc"), "the folders are rows of the one pane:\n{screen}");
         assert!(!screen.contains("Extra"), "the folder under the cursor must not open beside it:\n{screen}");
@@ -2612,7 +2634,7 @@ fn the_one_pane_view_holds_in_a_folder_that_has_subfolders() {
     for kind in [MouseEventKind::ScrollDown, MouseEventKind::ScrollUp] {
         app.on_mouse(MouseEvent { kind, column: pane.x + 3, row: pane.y + 3, modifiers: KeyModifiers::NONE });
         render(&mut app);
-        assert!(app.solo);
+        assert!(app.solo.on);
         assert_eq!(panes(&app), 1);
     }
     let _ = fs::remove_dir_all(&root);
@@ -2632,8 +2654,8 @@ fn listening_in_a_folder(seconds: f64) -> (App, PathBuf, PathBuf) {
     render(&mut app);
     app.navigate_to(&album);
     render(&mut app);
-    let row = app.levels[app.focus].entries.iter().position(|e| e.path == song).unwrap();
-    let col = app.focus;
+    let row = app.folders.levels[app.folders.focus].entries.iter().position(|e| e.path == song).unwrap();
+    let col = app.folders.focus;
     click(&mut app, |t| *t == Target::Row { col, row });
     click(&mut app, |t| *t == Target::Row { col, row });
     app.status.plays = app.engine.plays_sent();
@@ -2647,30 +2669,30 @@ fn listening_in_a_folder(seconds: f64) -> (App, PathBuf, PathBuf) {
 }
 
 fn panes_on_screen(app: &App) -> usize {
-    app.hits.iter().filter(|h| matches!(h.target, Target::Column(_))).count()
+    app.drawn.hits.iter().filter(|h| matches!(h.target, Target::Column(_))).count()
 }
 
 #[test]
 fn arrow_keys_never_bring_the_other_folders_back_while_you_listen() {
     let _g = serial();
     let (mut app, root, album) = listening_in_a_folder(20.0);
-    assert!(app.solo);
+    assert!(app.solo.on);
     for code in [KeyCode::F(1), KeyCode::Esc, KeyCode::F(10), KeyCode::Esc, KeyCode::Char('x'), KeyCode::Char('v'), KeyCode::Char('m')] {
         key(&mut app, code);
         render(&mut app);
-        assert!(app.solo, "{code:?} switched the one-pane view off");
+        assert!(app.solo.on, "{code:?} switched the one-pane view off");
     }
     app.on_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
     key(&mut app, KeyCode::Esc);
     app.on_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
     key(&mut app, KeyCode::Esc);
     render(&mut app);
-    assert!(app.solo, "opening and closing a dialog switched the one-pane view off");
+    assert!(app.solo.on, "opening and closing a dialog switched the one-pane view off");
     for code in [KeyCode::Down, KeyCode::Down, KeyCode::Down, KeyCode::Up, KeyCode::End, KeyCode::Up] {
         key(&mut app, code);
         let screen = render(&mut app);
         assert_eq!(panes_on_screen(&app), 1, "{code:?} showed two panes:\n{screen}");
-        assert_eq!(app.levels[app.focus].dir, album);
+        assert_eq!(app.folders.levels[app.folders.focus].dir, album);
     }
     let _ = fs::remove_dir_all(&root);
 }
@@ -2679,7 +2701,7 @@ fn arrow_keys_never_bring_the_other_folders_back_while_you_listen() {
 fn up_and_down_in_the_playing_folder_stay_in_one_pane_even_before_5_seconds() {
     let _g = serial();
     let (mut app, root, album) = listening_in_a_folder(2.0);
-    assert!(!app.solo);
+    assert!(!app.solo.on);
     assert_eq!(panes_on_screen(&app), 2);
     let mut landed_on_a_folder = false;
     for code in [KeyCode::Home, KeyCode::Down, KeyCode::Down, KeyCode::Down, KeyCode::Up, KeyCode::End, KeyCode::Char('k')] {
@@ -2688,7 +2710,7 @@ fn up_and_down_in_the_playing_folder_stay_in_one_pane_even_before_5_seconds() {
         landed_on_a_folder |= app.selected_entry().is_some_and(|e| e.kind == crate::fsx::Kind::Folder);
         assert_eq!(panes_on_screen(&app), 1, "{code:?} showed two panes:\n{screen}");
         assert!(!screen.contains("Extra"), "the folder under the cursor opened beside it:\n{screen}");
-        assert_eq!(app.levels[app.focus].dir, album);
+        assert_eq!(app.folders.levels[app.folders.focus].dir, album);
     }
     assert!(landed_on_a_folder);
     let _ = fs::remove_dir_all(&root);
@@ -2700,7 +2722,7 @@ fn up_and_down_still_browse_normally_when_the_music_is_in_another_folder() {
     let (mut app, root, album) = listening_in_a_folder(20.0);
     key(&mut app, KeyCode::Left);
     render(&mut app);
-    assert!(!app.solo);
+    assert!(!app.solo.on);
     assert_eq!(panes_on_screen(&app), 2);
     assert_ne!(app.current_dir(), album);
     key(&mut app, KeyCode::Down);
@@ -2765,11 +2787,12 @@ fn the_tags_at_the_start_of_an_mp3_are_read_with_or_without_a_picture() {
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
+use crate::picture::Picture;
 use crate::spectrum::Tap;
 use crate::viz::Trace;
 
 fn run_trace(
-    trace: &mut dyn crate::visuals::Picture,
+    trace: &mut dyn Picture,
     tap: &Tap,
     (columns, rows): (usize, u16),
     seed: u64,
@@ -2789,7 +2812,7 @@ fn run_trace(
     }
 }
 
-fn run_trace_silent(trace: &mut dyn crate::visuals::Picture, tap: &Tap, (columns, rows): (usize, u16), seed: u64, secs: f32, clock: &mut std::time::Instant) {
+fn run_trace_silent(trace: &mut dyn Picture, tap: &Tap, (columns, rows): (usize, u16), seed: u64, secs: f32, clock: &mut std::time::Instant) {
     for _ in 0..(secs * 30.0) as usize {
         *clock += std::time::Duration::from_millis(33);
         trace.update(tap, columns, rows, seed, *clock);
@@ -2797,7 +2820,7 @@ fn run_trace_silent(trace: &mut dyn crate::visuals::Picture, tap: &Tap, (columns
 }
 
 fn painted(trace: &mut Trace, theme: usize, (columns, rows): (usize, u16)) -> Buffer {
-    trace.use_theme(theme, || theme::THEMES[theme].trace_colors());
+    trace.use_theme(theme);
     let area = Rect::new(0, 0, columns as u16, rows);
     let mut buf = Buffer::empty(area);
     trace.paint(&mut buf, area);
@@ -2817,7 +2840,7 @@ fn trace_is_a_function_of_the_audio_and_nothing_else() {
     let size = (85, 13);
     let music = |t: f32| (synth_music(t) * 2.2).clamp(-1.0, 1.0);
     let picture = |signal: &dyn Fn(f32) -> f32, seed: u64| {
-        let (tap, mut trace) = (Tap::new(), Trace::new());
+        let (tap, mut trace) = (Tap::new(), Trace::default());
         let mut clock = std::time::Instant::now() + std::time::Duration::from_secs(5);
         run_trace(&mut trace, &tap, size, seed, 0.0, 3.0, signal, &mut clock);
         painted(&mut trace, dracula(), size)
@@ -2835,7 +2858,7 @@ fn trace_puts_bass_on_the_left_and_treble_on_the_right() {
     use std::f32::consts::TAU;
     let size = (90usize, 15u16);
     let height = |signal: &dyn Fn(f32) -> f32| {
-        let (tap, mut trace) = (Tap::new(), Trace::new());
+        let (tap, mut trace) = (Tap::new(), Trace::default());
         let mut clock = std::time::Instant::now() + std::time::Duration::from_secs(5);
         run_trace(&mut trace, &tap, size, 1, 0.0, 2.0, signal, &mut clock);
         let amps = trace.amps().to_vec();
@@ -2853,7 +2876,7 @@ fn trace_puts_bass_on_the_left_and_treble_on_the_right() {
 #[test]
 fn trace_follows_how_loud_the_music_is() {
     let size = (85, 13);
-    let (tap, mut trace) = (Tap::new(), Trace::new());
+    let (tap, mut trace) = (Tap::new(), Trace::default());
     let mut clock = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let mean = |t: &Trace| t.amps().iter().sum::<f32>() / t.amps().len() as f32;
     run_trace(&mut trace, &tap, size, 1, 0.0, 4.0, |t| (synth_music(t) * 2.2).clamp(-1.0, 1.0), &mut clock);
@@ -2870,7 +2893,7 @@ fn trace_follows_how_loud_the_music_is() {
 fn trace_adapts_to_quiet_masters_and_loud_ones_alike() {
     let size = (85, 13);
     let fill = |gain: f32| {
-        let (tap, mut trace) = (Tap::new(), Trace::new());
+        let (tap, mut trace) = (Tap::new(), Trace::default());
         let mut clock = std::time::Instant::now() + std::time::Duration::from_secs(5);
         run_trace(&mut trace, &tap, size, 1, 0.0, 20.0, |t| (synth_music(t) * gain).clamp(-1.0, 1.0), &mut clock);
         trace.amps().iter().sum::<f32>() / trace.amps().len() as f32
@@ -2883,7 +2906,7 @@ fn trace_adapts_to_quiet_masters_and_loud_ones_alike() {
 fn trace_flares_on_a_kick_and_not_on_a_steady_tone() {
     use std::f32::consts::TAU;
     let size = (85, 13);
-    let (tap, mut trace) = (Tap::new(), Trace::new());
+    let (tap, mut trace) = (Tap::new(), Trace::default());
     let mut clock = std::time::Instant::now() + std::time::Duration::from_secs(5);
     run_trace(&mut trace, &tap, size, 1, 0.0, 2.0, |t| 0.2 * (TAU * 220.0 * t).sin() + 0.1 * (TAU * 330.0 * t).sin(), &mut clock);
     assert!(trace.flash() < 0.05, "flare on a steady tone: {}", trace.flash());
@@ -2924,7 +2947,7 @@ fn trace_fades_into_one_solid_color_when_the_music_stops() {
     let flat = theme::THEMES[dracula()].trace_colors().at(crate::viz::BG_MIN);
     for silence_arrives in [true, false] {
         let how = if silence_arrives { "silence still arriving" } else { "nothing arriving" };
-        let (tap, mut trace) = (Tap::new(), Trace::new());
+        let (tap, mut trace) = (Tap::new(), Trace::default());
         let mut clock = std::time::Instant::now() + std::time::Duration::from_secs(5);
         for f in 0..90usize {
             run_trace(&mut trace, &tap, size, 1, f as f32 / 30.0, 1.0 / 30.0, trace_music, &mut clock);
@@ -2963,7 +2986,7 @@ fn trace_fades_into_one_solid_color_when_the_music_stops() {
 fn trace_comes_back_quickly_when_the_music_starts_again() {
     let size = (85usize, 12u16);
     let flat = theme::THEMES[dracula()].trace_colors().at(crate::viz::BG_MIN);
-    let (tap, mut trace) = (Tap::new(), Trace::new());
+    let (tap, mut trace) = (Tap::new(), Trace::default());
     let mut clock = std::time::Instant::now() + std::time::Duration::from_secs(5);
     run_trace(&mut trace, &tap, size, 1, 0.0, 3.0, trace_music, &mut clock);
     let playing = distance_from(&painted(&mut trace, dracula(), size), flat);
@@ -2988,7 +3011,7 @@ fn trace_comes_back_quickly_when_the_music_starts_again() {
 #[test]
 fn trace_does_not_fade_for_a_gap_between_two_sounds() {
     let size = (85usize, 12u16);
-    let (tap, mut trace) = (Tap::new(), Trace::new());
+    let (tap, mut trace) = (Tap::new(), Trace::default());
     let mut clock = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let with_a_rest = |t: f32| if (3.0..3.09).contains(&t) { 0.0 } else { trace_music(t) };
     run_trace(&mut trace, &tap, size, 1, 0.0, 6.0, with_a_rest, &mut clock);
@@ -3001,7 +3024,7 @@ fn trace_does_not_fade_for_a_gap_between_two_sounds() {
 fn trace_has_no_line_through_the_middle() {
     use crate::theme::luminance_of;
     for size in [(60usize, 9u16), (85, 12), (85, 13), (120, 14), (200, 21)] {
-        let (tap, mut trace) = (Tap::new(), Trace::new());
+        let (tap, mut trace) = (Tap::new(), Trace::default());
         let mut clock = std::time::Instant::now() + std::time::Duration::from_secs(5);
         for second in 0..4 {
             run_trace(&mut trace, &tap, size, 5, 1.0 + second as f32 * 2.0, 2.0, trace_music, &mut clock);
@@ -3009,7 +3032,9 @@ fn trace_has_no_line_through_the_middle() {
             let (columns, line) = (size.0 as u16, ((size.1 - 1) / 2) as usize);
             let rows = glyphs(&buf);
             let needles = |y: usize| rows[y].matches('|').count();
-            let light = |y: usize| (0..columns).map(|x| luminance_of(if buf[(x, y as u16)].symbol() == " " { buf[(x, y as u16)].bg } else { buf[(x, y as u16)].fg })).sum::<f32>();
+            let light = |y: usize| {
+                (0..columns).map(|x| luminance_of(if buf[(x, y as u16)].symbol() == " " { buf[(x, y as u16)].bg } else { buf[(x, y as u16)].fg })).sum::<f32>()
+            };
             let at = format!("{}x{} at {}s", size.0, size.1, 3 + 2 * second);
 
             let beside = needles(line - 1).max(needles(line + 1));
@@ -3021,14 +3046,22 @@ fn trace_has_no_line_through_the_middle() {
                 let row = |d: i32| (line as i32 + side * d) as usize;
                 let (middle, next, after) = (light(line), light(row(1)), light(row(2)));
                 assert!(middle <= 1.4 * next, "{at}: the middle row stands out as a bar on side {side}: {middle:.1} against {next:.1}");
-                assert!(middle - next <= (next - after) * 1.05 + 0.5, "{at}: the light does not fall away smoothly from the middle on side {side}: {middle:.1} {next:.1} {after:.1}");
+                assert!(
+                    middle - next <= (next - after) * 1.05 + 0.5,
+                    "{at}: the light does not fall away smoothly from the middle on side {side}: {middle:.1} {next:.1} {after:.1}"
+                );
             }
             for x in 0..columns {
                 let lum = |y: usize| {
                     let c = &buf[(x, y as u16)];
                     luminance_of(if c.symbol() == " " { c.bg } else { c.fg })
                 };
-                assert!(lum(line) <= 1.5 * lum(line - 1).max(lum(line + 1)) + 0.01, "{at}: column {x}: the middle row stands out ({} against {})", lum(line), lum(line - 1).max(lum(line + 1)));
+                assert!(
+                    lum(line) <= 1.5 * lum(line - 1).max(lum(line + 1)) + 0.01,
+                    "{at}: column {x}: the middle row stands out ({} against {})",
+                    lum(line),
+                    lum(line - 1).max(lum(line + 1))
+                );
             }
         }
     }
@@ -3037,7 +3070,7 @@ fn trace_has_no_line_through_the_middle() {
 #[test]
 fn trace_is_ascii_only() {
     for (columns, rows) in [(30usize, 5u16), (85, 13), (85, 12), (120, 14), (220, 21), (400, 30)] {
-        let (tap, mut trace) = (Tap::new(), Trace::new());
+        let (tap, mut trace) = (Tap::new(), Trace::default());
         let mut clock = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let mut seen = std::collections::BTreeSet::new();
         for step in 0..3 {
@@ -3067,7 +3100,7 @@ fn trace_never_draws_the_marks_that_look_ugly() {
     let signals: [(&str, &dyn Fn(f32) -> f32); 3] = [("loud music", &loud), ("noise", &noise), ("square wave", &square)];
     for (name, signal) in signals {
         for (columns, rows) in [(30usize, 5u16), (85, 12), (85, 13), (120, 14), (220, 21), (400, 30)] {
-            let (tap, mut trace) = (Tap::new(), Trace::new());
+            let (tap, mut trace) = (Tap::new(), Trace::default());
             let mut clock = std::time::Instant::now() + std::time::Duration::from_secs(5);
             for step in 0..4 {
                 run_trace(&mut trace, &tap, (columns, rows), 3, step as f32 * 1.5, 1.5, signal, &mut clock);
@@ -3082,14 +3115,14 @@ fn trace_never_draws_the_marks_that_look_ugly() {
 
 #[test]
 fn trace_has_the_same_picture_in_every_theme_and_only_the_colors_change() {
-    use crate::theme::{luminance_of, THEMES};
+    use crate::theme::{THEMES, luminance_of};
     use ratatui::style::Color;
     let size = (85usize, 13u16);
-    let (tap, mut trace) = (Tap::new(), Trace::new());
+    let (tap, mut trace) = (Tap::new(), Trace::default());
     let mut clock = std::time::Instant::now() + std::time::Duration::from_secs(5);
     run_trace(&mut trace, &tap, size, 5, 0.0, 3.0, trace_music, &mut clock);
     let reference = painted(&mut trace, dracula(), size);
-    let (quiet_tap, mut quiet) = (Tap::new(), Trace::new());
+    let (quiet_tap, mut quiet) = (Tap::new(), Trace::default());
     run_trace_silent(&mut quiet, &quiet_tap, size, 5, 1.0, &mut clock);
     let line = (size.1 - 1) / 2;
     let mut looks = std::collections::BTreeSet::new();
@@ -3125,7 +3158,7 @@ fn trace_has_the_same_picture_in_every_theme_and_only_the_colors_change() {
 fn trace_ignores_redraws_that_come_between_frames() {
     let size = (85, 13);
     let run = |extra: bool| {
-        let (tap, mut trace) = (Tap::new(), Trace::new());
+        let (tap, mut trace) = (Tap::new(), Trace::default());
         let mut clock = std::time::Instant::now() + std::time::Duration::from_secs(5);
         for f in 0..90usize {
             let mut w = tap.writer();
@@ -3154,7 +3187,7 @@ fn trace_copes_with_any_window_size() {
         w.push((synth_music(i as f32 / 48_000.0) * 2.2).clamp(-1.0, 1.0));
     }
     drop(w);
-    let mut trace = Trace::new();
+    let mut trace = Trace::default();
     let mut clock = std::time::Instant::now() + std::time::Duration::from_secs(5);
     for columns in [1usize, 2, 3, 7, 30, 64, 85, 119, 301, 640] {
         for rows in [1u16, 2, 3, 4, 5, 6, 9, 12, 13, 31, 60] {
@@ -3162,7 +3195,7 @@ fn trace_copes_with_any_window_size() {
                 clock += std::time::Duration::from_millis(33);
                 trace.update(&tap, columns, rows, 3, clock);
             }
-            trace.use_theme(0, || theme::THEMES[0].trace_colors());
+            trace.use_theme(0);
             let mut buf = Buffer::empty(Rect::new(0, 0, columns as u16 + 6, rows + 4));
             trace.paint(&mut buf, Rect::new(3, 2, columns as u16, rows));
             for y in 0..rows + 4 {
@@ -3178,10 +3211,10 @@ fn trace_copes_with_any_window_size() {
 #[test]
 fn trace_cells_all_get_painted() {
     let size = (60usize, 11u16);
-    let (tap, mut trace) = (Tap::new(), Trace::new());
+    let (tap, mut trace) = (Tap::new(), Trace::default());
     let mut clock = std::time::Instant::now() + std::time::Duration::from_secs(5);
     run_trace(&mut trace, &tap, size, 1, 0.0, 2.0, |t| (synth_music(t) * 2.2).clamp(-1.0, 1.0), &mut clock);
-    trace.use_theme(dracula(), || theme::THEMES[dracula()].trace_colors());
+    trace.use_theme(dracula());
     let area = Rect::new(0, 0, size.0 as u16, size.1);
     let mut buf = Buffer::empty(area);
     buf.set_style(area, ratatui::style::Style::default().fg(ratatui::style::Color::Rgb(1, 2, 3)).bg(ratatui::style::Color::Rgb(4, 5, 6)));
@@ -3192,7 +3225,10 @@ fn trace_cells_all_get_painted() {
     for y in 0..size.1 {
         for x in 0..size.0 as u16 {
             let c = &buf[(x, y)];
-            assert!(c.symbol() != "Z" && c.bg != ratatui::style::Color::Rgb(4, 5, 6) && c.fg != ratatui::style::Color::Rgb(1, 2, 3), "cell {x},{y} left as it was");
+            assert!(
+                c.symbol() != "Z" && c.bg != ratatui::style::Color::Rgb(4, 5, 6) && c.fg != ratatui::style::Color::Rgb(1, 2, 3),
+                "cell {x},{y} left as it was"
+            );
         }
     }
 }
@@ -3258,15 +3294,15 @@ fn the_screen_keeps_animating_for_the_trace_and_rests_when_it_is_still() {
     app.run(Action::ToggleVisual(Visual::Trace));
     let quick = std::time::Duration::from_millis(33);
     assert_eq!(app.frame_interval(), std::time::Duration::from_millis(500));
-    let tap = app.tap.clone();
+    let tap = app.viz.tap.clone();
     let mut clock = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    run_trace(app.visuals.picture(Visual::Trace), &tap, (85, 13), 1, 0.0, 1.0, |t| (synth_music(t) * 2.2).clamp(-1.0, 1.0), &mut clock);
+    run_trace(app.viz.visuals.picture(Visual::Trace), &tap, (85, 13), 1, 0.0, 1.0, |t| (synth_music(t) * 2.2).clamp(-1.0, 1.0), &mut clock);
     assert_eq!(app.frame_interval(), quick);
-    run_trace_silent(app.visuals.picture(Visual::Trace), &tap, (85, 13), 1, 4.0, &mut clock);
+    run_trace_silent(app.viz.visuals.picture(Visual::Trace), &tap, (85, 13), 1, 4.0, &mut clock);
     assert_eq!(app.frame_interval(), std::time::Duration::from_millis(500));
     app.run(Action::ToggleVisual(Visual::Spectrum));
-    run_trace(app.visuals.picture(Visual::Trace), &tap, (85, 13), 1, 0.0, 1.0, |t| (synth_music(t) * 2.2).clamp(-1.0, 1.0), &mut clock);
-    assert!(app.visuals.picture(Visual::Trace).is_active());
+    run_trace(app.viz.visuals.picture(Visual::Trace), &tap, (85, 13), 1, 0.0, 1.0, |t| (synth_music(t) * 2.2).clamp(-1.0, 1.0), &mut clock);
+    assert!(app.viz.visuals.picture(Visual::Trace).is_active());
     assert_eq!(app.frame_interval(), std::time::Duration::from_millis(500));
     let _ = fs::remove_dir_all(&root);
 }
@@ -3302,7 +3338,7 @@ fn the_trace_slot_has_the_analyzers_size_and_takes_nothing_from_the_folders() {
     let _g = serial();
     let root = library();
     let mut app = App::new(Some(root.join("Music")));
-    let pane_y = |app: &App| app.hits.iter().find(|h| matches!(h.target, Target::Column(_))).unwrap().rect.y;
+    let pane_y = |app: &App| app.drawn.hits.iter().find(|h| matches!(h.target, Target::Column(_))).unwrap().rect.y;
     let mut clock = std::time::Instant::now() + std::time::Duration::from_secs(5);
     for (w, h) in [(80u16, 24u16), (110, 30), (160, 48)] {
         app.settings.visual = Visual::Spectrum;
@@ -3321,16 +3357,19 @@ fn the_trace_slot_has_the_analyzers_size_and_takes_nothing_from_the_folders() {
                 assert!(c.symbol() == " " && c.fg == flat && c.bg == flat, "{w}x{h}: {x},{y} of the slot is not the solid color: {c:?}");
             }
         }
-        let tap = app.tap.clone();
-        run_trace(app.visuals.picture(Visual::Trace), &tap, (w as usize, rows), 0, 0.0, 3.0, trace_music, &mut clock);
+        let tap = app.viz.tap.clone();
+        run_trace(app.viz.visuals.picture(Visual::Trace), &tap, (w as usize, rows), 0, 0.0, 3.0, trace_music, &mut clock);
         let buf = draw_at(&mut app, w, h);
         let middle = top + (rows - 1) / 2;
         let needles = |y: u16| (0..w).filter(|&x| buf[(x, y)].symbol() == "|").count();
         assert!(needles(middle) > w as usize / 8, "{w}x{h}: only {} needles on the middle row of the slot", needles(middle));
         assert!(needles(middle) >= needles(middle - 1), "{w}x{h}: the middle row has fewer needles than the one above it");
-        run_trace(app.visuals.picture(Visual::Trace), &tap, (w as usize, rows), 0, 3.0, 4.0, |_| 0.0, &mut clock);
+        run_trace(app.viz.visuals.picture(Visual::Trace), &tap, (w as usize, rows), 0, 3.0, 4.0, |_| 0.0, &mut clock);
         let buf = draw_at(&mut app, w, h);
-        assert!((top..top + rows).all(|y| (0..w).all(|x| buf[(x, y)].symbol() == " " && buf[(x, y)].bg == flat)), "{w}x{h}: the slot did not settle to the solid color");
+        assert!(
+            (top..top + rows).all(|y| (0..w).all(|x| buf[(x, y)].symbol() == " " && buf[(x, y)].bg == flat)),
+            "{w}x{h}: the slot did not settle to the solid color"
+        );
     }
 }
 
@@ -3338,7 +3377,7 @@ fn the_trace_slot_has_the_analyzers_size_and_takes_nothing_from_the_folders() {
 #[ignore]
 fn trace_text_dump() {
     for (columns, rows) in [(83usize, 5u16), (83, 9), (83, 13), (100, 21)] {
-        let (tap, mut trace) = (Tap::new(), Trace::new());
+        let (tap, mut trace) = (Tap::new(), Trace::default());
         let mut clock = std::time::Instant::now() + std::time::Duration::from_secs(5);
         for second in 0..4 {
             run_trace(&mut trace, &tap, (columns, rows), 7, second as f32 * 2.0, 2.0, |t| (synth_music(t) * 2.2).clamp(-1.0, 1.0), &mut clock);
@@ -3363,7 +3402,7 @@ fn trace_parity_dump() {
     let bytes = fs::read(env("TRACE_AUDIO", "")).unwrap();
     let audio: Vec<f32> = bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
 
-    let (tap, mut trace) = (Tap::new(), Trace::new());
+    let (tap, mut trace) = (Tap::new(), Trace::default());
     let mut clock = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let mut amps = fs::File::create(format!("{out}/rust_amps.csv")).unwrap();
     let mut flash = fs::File::create(format!("{out}/rust_flash.csv")).unwrap();
@@ -3439,7 +3478,7 @@ fn trace_cost_report() {
             let mut previous: Option<ratatui::buffer::Buffer> = None;
             let (mut per_frame, mut cells, mut spent) = (Vec::new(), Vec::new(), Duration::ZERO);
             for f in 0..frames + 30 {
-                let mut wr = app.tap.writer();
+                let mut wr = app.viz.tap.writer();
                 for i in 0..1600 {
                     wr.push((synth_music((f * 1600 + i) as f32 / 48_000.0) * 2.2).clamp(-1.0, 1.0));
                 }
@@ -3489,7 +3528,7 @@ fn trace_cost_report() {
 #[ignore]
 fn trace_churn_report() {
     for (columns, rows) in [(80usize, 9u16), (120, 14), (200, 21)] {
-        let (tap, mut trace) = (Tap::new(), Trace::new());
+        let (tap, mut trace) = (Tap::new(), Trace::default());
         let mut clock = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let mut prev: Option<Buffer> = None;
         let (mut glyph, mut fg_only, mut bg_only, mut both, mut frames) = (0usize, 0usize, 0usize, 0usize, 0usize);
@@ -3506,8 +3545,22 @@ fn trace_churn_report() {
                         let (g, fg, bg) = (a.symbol() != b.symbol(), a.fg != b.fg, a.bg != b.bg);
                         let fg = fg && b.symbol() != " ";
                         if g || fg || bg {
-                            if g { glyph += 1 } else if fg && bg { both += 1 } else if fg { fg_only += 1 } else { bg_only += 1 }
-                            if y as usize == line { line_cells += 1 } else if b.symbol() != " " || a.symbol() != " " { needle_cells += 1 } else { empty_cells += 1 }
+                            if g {
+                                glyph += 1;
+                            } else if fg && bg {
+                                both += 1;
+                            } else if fg {
+                                fg_only += 1;
+                            } else {
+                                bg_only += 1;
+                            }
+                            if y as usize == line {
+                                line_cells += 1;
+                            } else if b.symbol() != " " || a.symbol() != " " {
+                                needle_cells += 1;
+                            } else {
+                                empty_cells += 1;
+                            }
                         }
                     }
                 }
@@ -3517,8 +3570,19 @@ fn trace_churn_report() {
         let n = frames as f64;
         let total = (glyph + fg_only + bg_only + both) as f64 / n;
         println!("{columns}x{rows} ({} cells): {total:.0} changed cells per frame", columns * rows as usize);
-        println!("   glyph changed {:.0}, color only: fg {:.0}, bg {:.0}, both {:.0}", glyph as f64 / n, fg_only as f64 / n, bg_only as f64 / n, both as f64 / n);
-        println!("   on the middle row {:.0}, on or at the end of a needle {:.0}, blank cells whose glow changed {:.0}", line_cells as f64 / n, needle_cells as f64 / n, empty_cells as f64 / n);
+        println!(
+            "   glyph changed {:.0}, color only: fg {:.0}, bg {:.0}, both {:.0}",
+            glyph as f64 / n,
+            fg_only as f64 / n,
+            bg_only as f64 / n,
+            both as f64 / n
+        );
+        println!(
+            "   on the middle row {:.0}, on or at the end of a needle {:.0}, blank cells whose glow changed {:.0}",
+            line_cells as f64 / n,
+            needle_cells as f64 / n,
+            empty_cells as f64 / n
+        );
     }
 }
 
@@ -3540,7 +3604,7 @@ fn trace_cells_dump() {
         other => panic!("not a plain color: {other:?}"),
     };
 
-    let (tap, mut trace) = (Tap::new(), Trace::new());
+    let (tap, mut trace) = (Tap::new(), Trace::default());
     let mut clock = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let frames = audio.len() / 1600;
     for f in 0..frames {
@@ -3598,7 +3662,7 @@ fn trace_cells_dump() {
 #[test]
 fn trace_repaints_the_same_picture_until_the_music_moves_it_on() {
     let size = (85, 13);
-    let (tap, mut trace) = (Tap::new(), Trace::new());
+    let (tap, mut trace) = (Tap::new(), Trace::default());
     let mut clock = std::time::Instant::now() + std::time::Duration::from_secs(5);
     for f in 0..90usize {
         run_trace(&mut trace, &tap, size, 1, f as f32 / 30.0, 1.0 / 30.0, |t| (synth_music(t) * 2.2).clamp(-1.0, 1.0), &mut clock);
@@ -3612,7 +3676,7 @@ fn trace_repaints_the_same_picture_until_the_music_moves_it_on() {
 #[test]
 fn trace_changes_a_modest_share_of_the_cells_from_one_frame_to_the_next() {
     for size in [(80usize, 9u16), (120, 14), (200, 21)] {
-        let (tap, mut trace) = (Tap::new(), Trace::new());
+        let (tap, mut trace) = (Tap::new(), Trace::default());
         let mut clock = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let (mut prev, mut changed, mut frames) = (None::<Buffer>, 0usize, 0usize);
         for f in 0..240usize {
@@ -3696,11 +3760,11 @@ fn import_playlist_check_marks_enter_and_double_click() {
     let library = crate::playlists::dir();
     let names: Vec<String> = crate::playlists::list_in(&library).iter().map(|p| crate::playlists::name_of(p)).collect();
     assert_eq!(names, ["one", "three"]);
-    let view = app.playlists.as_ref().expect("the Playlists view opens");
+    let view = app.view.playlists().expect("the Playlists view opens");
     assert_eq!(view.names, ["one", "three"]);
     assert!(app.toast.as_ref().is_some_and(|(m, _)| m.contains("imported 2 playlists")));
 
-    app.playlists = None;
+    app.view = View::Folders;
     open_import_at(&mut app, &lists);
     click(&mut app, |t| *t == Target::OpenRow(1));
     let r = rect_of(&app, |t| *t == Target::OpenRow(3));
@@ -3709,9 +3773,9 @@ fn import_playlist_check_marks_enter_and_double_click() {
     assert!(app.overlay.is_none());
     let names: Vec<String> = crate::playlists::list_in(&library).iter().map(|p| crate::playlists::name_of(p)).collect();
     assert_eq!(names, ["one", "three", "two"]);
-    assert_eq!(app.playlists.as_ref().unwrap().names[app.playlists.as_ref().unwrap().selected], "two");
+    assert_eq!(app.view.playlists().unwrap().names[app.view.playlists().unwrap().selected], "two");
 
-    app.playlists = None;
+    app.view = View::Folders;
     open_import_at(&mut app, &lists);
     key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::Enter);
@@ -3742,17 +3806,17 @@ fn playback_menu_has_playlists_on_top_and_the_view_plays() {
     render(&mut app);
     click(&mut app, |t| *t == Target::MenuItem(0));
     let screen = render(&mut app);
-    assert!(app.playlists.is_some());
+    assert!(app.view.playlists().is_some());
     assert!(screen.contains("one") && screen.contains("two") && screen.contains("01 - Filler"), "{screen}");
 
     let plays = app.engine.plays_sent();
     key(&mut app, KeyCode::Right);
-    assert!(app.playlists.as_ref().unwrap().on_songs);
+    assert!(app.view.playlists().unwrap().on_songs);
     key(&mut app, KeyCode::Enter);
     assert_eq!(app.engine.plays_sent(), plays + 1);
     key(&mut app, KeyCode::Left);
     key(&mut app, KeyCode::Down);
-    assert_eq!(app.playlists.as_ref().unwrap().selected, 1);
+    assert_eq!(app.view.playlists().unwrap().selected, 1);
     render(&mut app);
     let r = rect_of(&app, |t| *t == Target::PlaylistRow(0));
     click_at(&mut app, r.x + 1, r.y, MouseButton::Left);
@@ -3760,12 +3824,12 @@ fn playback_menu_has_playlists_on_top_and_the_view_plays() {
     assert_eq!(app.engine.plays_sent(), plays + 2);
 
     key(&mut app, KeyCode::Esc);
-    assert!(app.playlists.is_none());
+    assert!(app.view.playlists().is_none());
     app.run(Action::Playlists);
-    assert!(app.playlists.is_some());
+    assert!(app.view.playlists().is_some());
     assert_eq!(app.menu_items(1)[0].checked, Some(true));
     app.run(Action::Playlists);
-    assert!(app.playlists.is_none());
+    assert!(app.view.playlists().is_none());
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -3804,7 +3868,7 @@ fn new_playlist_asks_for_a_name_and_makes_it() {
     assert!(app.overlay.is_none());
     assert!(!app.quit, "typing q in the box must not quit");
     assert_eq!(fs::read_to_string(lib.join("Mix q.m3u8")).unwrap(), "#EXTM3U\n");
-    let v = app.playlists.as_ref().expect("the Playlists view shows the new playlist");
+    let v = app.view.playlists().expect("the Playlists view shows the new playlist");
     assert_eq!(v.names, ["Mix q"]);
 
     app.run(Action::NewPlaylist);
@@ -3868,7 +3932,7 @@ fn right_click_a_playlist_to_rename_or_delete_it() {
     key(&mut app, KeyCode::Enter);
     assert!(app.overlay.is_none());
     assert!(!a.exists() && lib.join("gamma.m3u8").is_file());
-    let v = app.playlists.as_ref().unwrap();
+    let v = app.view.playlists().unwrap();
     assert_eq!(v.names, ["beta", "gamma"]);
     assert_eq!(v.names[v.selected], "gamma");
 
@@ -3878,7 +3942,7 @@ fn right_click_a_playlist_to_rename_or_delete_it() {
     render(&mut app);
     click(&mut app, |t| *t == Target::MenuItem(5));
     assert!(!lib.join("gamma.m3u8").exists());
-    let v = app.playlists.as_ref().unwrap();
+    let v = app.view.playlists().unwrap();
     assert_eq!(v.names, ["beta"]);
     assert!(app.toast.as_ref().is_some_and(|(m, _)| m == "deleted gamma"));
 
@@ -3927,7 +3991,7 @@ fn playlists_work_with_the_keyboard_alone() {
     type_text(&mut app, "mm one");
     key(&mut app, KeyCode::Enter);
     assert!(lib.join("mm one.m3u8").is_file());
-    assert!(app.playlists.is_some());
+    assert!(app.view.playlists().is_some());
 
     key(&mut app, KeyCode::F(2));
     assert!(matches!(&app.overlay, Some(Overlay::PlaylistName(n, NameFor::Rename(_))) if n == "mm one"));
@@ -3945,18 +4009,18 @@ fn playlists_work_with_the_keyboard_alone() {
     key(&mut app, KeyCode::Down);
     assert_eq!(app.menu.as_ref().unwrap().hover, Some(1));
     key(&mut app, KeyCode::Esc);
-    assert!(app.menu.is_none() && app.playlists.is_some());
+    assert!(app.menu.is_none() && app.view.playlists().is_some());
 
     key(&mut app, KeyCode::Delete);
     assert!(!lib.join("mm two.m3u8").exists());
     assert!(render(&mut app).contains("No Playlists Yet"));
     key(&mut app, KeyCode::Esc);
-    assert!(app.playlists.is_none());
+    assert!(app.view.playlists().is_none());
 
     crate::playlists::create_in("kb", &lib).unwrap();
-    let row = row_named(&app, app.focus, "02 - I Don't Wanna Hear It.wav");
+    let row = row_named(&app, app.folders.focus, "02 - I Don't Wanna Hear It.wav");
     render(&mut app);
-    let col = app.focus;
+    let col = app.folders.focus;
     click(&mut app, |t| *t == Target::Row { col, row });
     render(&mut app);
     key(&mut app, KeyCode::Char('m'));
@@ -3985,9 +4049,9 @@ fn right_click_a_song_to_add_it_to_a_playlist() {
     render(&mut app);
     let labels = |app: &App| -> Vec<String> { app.menu.as_ref().unwrap().items.iter().map(|i| i.label.clone()).collect() };
     let right_click_row = |app: &mut App, name: &str| {
-        let row = row_named(app, app.focus, name);
+        let row = row_named(app, app.folders.focus, name);
         render(app);
-        let col = app.focus;
+        let col = app.folders.focus;
         let r = rect_of(app, |t| *t == Target::Row { col, row });
         click_at(app, r.x + 1, r.y, MouseButton::Right);
     };
@@ -4027,9 +4091,9 @@ fn right_click_a_song_to_add_it_to_a_playlist() {
     assert_eq!(fs::read_to_string(&one).unwrap(), text);
     assert!(app.toast.as_ref().is_some_and(|(m, _)| m.contains("already in one")));
 
-    let third = row_named(&app, app.focus, "10 - Seeing Red.wav");
-    let col = app.focus;
-    app.hits.clear();
+    let third = row_named(&app, app.folders.focus, "10 - Seeing Red.wav");
+    let col = app.folders.focus;
+    app.drawn.hits.clear();
     render(&mut app);
     click(&mut app, |t| *t == Target::Row { col, row: third });
     key(&mut app, KeyCode::Char('a'));
@@ -4144,8 +4208,8 @@ fn synthmoonwave_cells_dump() {
     let _g = serial();
     let root = std::env::temp_dir().join(format!("urchin_moonwave_render_{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
-    std::env::set_var("HOME", &root);
-    std::env::set_var("XDG_CONFIG_HOME", root.join("config"));
+    set_env("HOME", &root);
+    set_env("XDG_CONFIG_HOME", root.join("config"));
     let album = root.join("Music/Electronic/The Midnight/Endless Summer");
     fs::create_dir_all(&album).unwrap();
     for song in ["Endless Summer", "Sunset", "Vampires", "Gloria"] {
@@ -4181,17 +4245,19 @@ fn synthmoonwave_cells_dump() {
         app.status.error = None;
         app.toast = None;
     };
-    let index = theme::index_of(&theme_name).or_else(|| theme::index_of(&theme_name.replace('-', " "))).unwrap_or_else(|| panic!("no theme called {theme_name}"));
+    let index =
+        theme::index_of(&theme_name).or_else(|| theme::index_of(&theme_name.replace('-', " "))).unwrap_or_else(|| panic!("no theme called {theme_name}"));
     let mut app = App::new(Some(root.join("Music")));
     app.theme = index;
-    app.tap.set_rate(48_000);
+    app.viz.tap.set_rate(48_000);
     app.navigate_to(&album);
     app.run(Action::ToggleVisual(visual));
     playing(&mut app);
     draw_at(&mut app, w, h);
-    let (cols, rows) = (app.analyzer_rect.width as usize, app.analyzer_rect.height);
-    let tap = app.tap.clone();
-    let song: Option<Vec<f32>> = std::env::var("MW_SONG").ok().map(|p| fs::read(p).unwrap().chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect());
+    let (cols, rows) = (app.drawn.analyzer.width as usize, app.drawn.analyzer.height);
+    let tap = app.viz.tap.clone();
+    let song: Option<Vec<f32>> =
+        std::env::var("MW_SONG").ok().map(|p| fs::read(p).unwrap().chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect());
     let music = |t: f32| match &song {
         Some(s) => s.get((t * 48_000.0) as usize).copied().unwrap_or(0.0),
         None => (synth_music(t) * 2.2).clamp(-1.0, 1.0),
@@ -4211,7 +4277,7 @@ fn synthmoonwave_cells_dump() {
         drop(wr);
         clock += std::time::Duration::from_millis(33);
         let seed = app.trace_seed();
-        app.visuals.picture(visual).update(&tap, cols, rows, seed, clock);
+        app.viz.visuals.picture(visual).update(&tap, cols, rows, seed, clock);
         playing(&mut app);
         if stills.is_empty() {
             let buf = draw_at(&mut app, w, h);
@@ -4339,7 +4405,23 @@ fn settings_menu_has_a_visualizers_heading_and_short_names() {
     let mut sorted = visualizers.clone();
     sorted.sort_by_key(|l| l.to_lowercase());
     assert_eq!(visualizers, sorted);
-    assert_eq!(visualizers, ["Bokeh", "Bokeh Light", "Club Lights", "Galaxy", "Lines", "Oscilloscope", "Spectroscope", "Stereo", "SynthMoonWave", "Synthwave", "Trace", "Vectorscope"]);
+    assert_eq!(
+        visualizers,
+        [
+            "Bokeh",
+            "Bokeh Light",
+            "Club Lights",
+            "Galaxy",
+            "Lines",
+            "Oscilloscope",
+            "Spectroscope",
+            "Stereo",
+            "SynthMoonWave",
+            "Synthwave",
+            "Trace",
+            "Vectorscope"
+        ]
+    );
 
     render(&mut app);
     click(&mut app, |t| *t == Target::Menu(2));
@@ -4349,7 +4431,7 @@ fn settings_menu_has_a_visualizers_heading_and_short_names() {
     assert!(line.find("[ Visualizers ]").unwrap() > bokeh.find("Bokeh").unwrap() - 2, "{screen}");
     app.menu.as_mut().unwrap().hover = Some(at - 1);
     render(&mut app);
-    assert!(!app.hits.iter().any(|h| h.target == Target::MenuItem(at - 1)));
+    assert!(!app.drawn.hits.iter().any(|h| h.target == Target::MenuItem(at - 1)));
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -4376,7 +4458,24 @@ fn a_fresh_install_starts_on_stereo_and_remembers_the_last_visualizer() {
     drop(app);
     let mut app = App::new(Some(root.join("Music")));
     assert!(!app.settings.analyzer);
-    assert!(app.menu_items(2).iter().all(|i| i.checked != Some(true) || !["Bokeh", "Bokeh Light", "Lines", "Stereo", "Trace", "Galaxy", "Synthwave", "SynthMoonWave", "Club Lights", "Oscilloscope", "Vectorscope", "Spectroscope"].contains(&i.label.as_str())));
+    assert!(app.menu_items(2).iter().all(|i| {
+        i.checked != Some(true)
+            || ![
+                "Bokeh",
+                "Bokeh Light",
+                "Lines",
+                "Stereo",
+                "Trace",
+                "Galaxy",
+                "Synthwave",
+                "SynthMoonWave",
+                "Club Lights",
+                "Oscilloscope",
+                "Vectorscope",
+                "Spectroscope",
+            ]
+            .contains(&i.label.as_str())
+    }));
 
     app.run(Action::ToggleVisual(Visual::Trace));
     drop(app);
@@ -4433,7 +4532,7 @@ fn the_queue_view_lists_the_queue_and_the_keyboard_edits_it() {
     render(&mut app);
 
     key(&mut app, KeyCode::Char('W'));
-    assert!(app.queue_view.is_some() && app.playlists.is_none());
+    assert!(app.view.queue().is_some() && app.view.playlists().is_none());
     let screen = render(&mut app);
     assert!(screen.contains("Queue · 3 songs") && screen.contains("01 - Filler") && screen.contains("10 - Seeing Red"), "{screen}");
     assert_eq!(app.menu_items(1)[1].checked, Some(true));
@@ -4442,10 +4541,10 @@ fn the_queue_view_lists_the_queue_and_the_keyboard_edits_it() {
     key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::Char('J'));
     assert_eq!(queue_order(&app), ["01", "10", "02"]);
-    assert_eq!(app.queue_view.as_ref().unwrap().selected, 2);
+    assert_eq!(app.view.queue().unwrap().selected, 2);
     key(&mut app, KeyCode::Char('K'));
     assert_eq!(queue_order(&app), ["01", "02", "10"]);
-    assert_eq!(app.queue_view.as_ref().unwrap().selected, 1);
+    assert_eq!(app.view.queue().unwrap().selected, 1);
     app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
     assert_eq!(queue_order(&app), ["01", "10", "02"]);
     app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
@@ -4453,24 +4552,24 @@ fn the_queue_view_lists_the_queue_and_the_keyboard_edits_it() {
 
     key(&mut app, KeyCode::Delete);
     assert_eq!(queue_order(&app), ["01", "10"]);
-    assert_eq!(app.queue_view.as_ref().unwrap().selected, 1);
+    assert_eq!(app.view.queue().unwrap().selected, 1);
 
     key(&mut app, KeyCode::Char('Q'));
     key(&mut app, KeyCode::Right);
     assert_eq!(queue_order(&app), ["01", "10"]);
 
     key(&mut app, KeyCode::Esc);
-    assert!(app.queue_view.is_none());
-    let row = row_named(&app, app.focus, "02 - I Don't Wanna Hear It.wav");
-    let col = app.focus;
+    assert!(app.view.queue().is_none());
+    let row = row_named(&app, app.folders.focus, "02 - I Don't Wanna Hear It.wav");
+    let col = app.folders.focus;
     render(&mut app);
     click(&mut app, |t| *t == Target::Row { col, row });
     key(&mut app, KeyCode::Char('Q'));
     assert_eq!(queue_order(&app), ["01", "10", "02"]);
     app.navigate_to(album.parent().unwrap());
     render(&mut app);
-    let row = row_named(&app, app.focus, "Complete Discography");
-    let col = app.focus;
+    let row = row_named(&app, app.folders.focus, "Complete Discography");
+    let col = app.folders.focus;
     click(&mut app, |t| *t == Target::Row { col, row });
     key(&mut app, KeyCode::Char('Q'));
     assert_eq!(app.status.queue.len(), 6);
@@ -4490,15 +4589,15 @@ fn the_queue_view_works_with_the_mouse() {
     render(&mut app);
     click(&mut app, |t| *t == Target::MenuItem(1));
     let screen = render(&mut app);
-    assert!(app.queue_view.is_some());
+    assert!(app.view.queue().is_some());
     assert!(screen.contains("The queue is empty") && screen.contains("Add to Queue"), "{screen}");
     click(&mut app, |t| *t == Target::Back);
-    assert!(app.queue_view.is_none());
+    assert!(app.view.queue().is_none());
     app.run(Action::Playlists);
     app.run(Action::Queue);
-    assert!(app.playlists.is_none() && app.queue_view.is_some());
+    assert!(app.view.playlists().is_none() && app.view.queue().is_some());
     app.run(Action::Playlists);
-    assert!(app.queue_view.is_none() && app.playlists.is_some());
+    assert!(app.view.queue().is_none() && app.view.playlists().is_some());
     app.run(Action::Playlists);
 
     load_queue(&mut app, &songs);
@@ -4510,7 +4609,21 @@ fn the_queue_view_works_with_the_mouse() {
     let labels: Vec<String> = app.menu.as_ref().unwrap().items.iter().map(|i| i.label.clone()).collect();
     assert_eq!(
         labels,
-        ["Play", "", "Move Up", "Move Down", "Remove", "", "Add to Playlist", crate::reveal::label(), "Copy Path", "", "Shuffle Queue", "Clear Queue", "Save Queue as Playlist…"]
+        [
+            "Play",
+            "",
+            "Move Up",
+            "Move Down",
+            "Remove",
+            "",
+            "Add to Playlist",
+            crate::reveal::label(),
+            "Copy Path",
+            "",
+            "Shuffle Queue",
+            "Clear Queue",
+            "Save Queue as Playlist…"
+        ]
     );
     render(&mut app);
     click(&mut app, |t| *t == Target::MenuItem(4));
@@ -4523,13 +4636,13 @@ fn the_queue_view_works_with_the_mouse() {
     app.on_mouse(ev(MouseEventKind::Drag(MouseButton::Left), b));
     app.on_mouse(ev(MouseEventKind::Up(MouseButton::Left), b));
     assert_eq!(queue_order(&app), ["10", "01"]);
-    assert_eq!(app.queue_view.as_ref().unwrap().selected, 1);
-    assert!(app.drag.is_none());
+    assert_eq!(app.view.queue().unwrap().selected, 1);
+    assert!(app.pointer.drag.is_none());
 
     render(&mut app);
     let a = rect_of(&app, |t| *t == Target::QueueRow(0));
     click_at(&mut app, a.x + 2, a.y, MouseButton::Left);
-    assert_eq!(app.queue_view.as_ref().unwrap().selected, 0);
+    assert_eq!(app.view.queue().unwrap().selected, 0);
     assert_eq!(queue_order(&app), ["10", "01"]);
     let _ = fs::remove_dir_all(&root);
 }
@@ -4554,14 +4667,14 @@ fn the_queue_scrolls_and_keeps_the_highlight_in_view() {
     assert!(screen.contains("Queue · 60 songs") && screen.contains("00 - song") && !screen.contains("59 - song"), "{screen}");
     key(&mut app, KeyCode::End);
     let screen = render(&mut app);
-    assert_eq!(app.queue_view.as_ref().unwrap().selected, 59);
+    assert_eq!(app.view.queue().unwrap().selected, 59);
     assert!(screen.contains("59 - song") && !screen.contains("00 - song"), "{screen}");
     let r = rect_of(&app, |t| matches!(t, Target::QueueRow(_)));
     for _ in 0..10 {
         app.on_mouse(MouseEvent { kind: MouseEventKind::ScrollUp, column: r.x + 2, row: r.y, modifiers: KeyModifiers::NONE });
     }
     let screen = render(&mut app);
-    assert_eq!(app.queue_view.as_ref().unwrap().selected, 59);
+    assert_eq!(app.view.queue().unwrap().selected, 59);
     assert!(screen.contains("25 - song") && !screen.contains("59 - song"), "{screen}");
     let _ = fs::remove_dir_all(&root);
 }
@@ -4612,7 +4725,7 @@ fn the_queue_can_be_shuffled_cleared_and_saved_as_a_playlist() {
     }
     key(&mut app, KeyCode::Enter);
     assert!(app.overlay.is_none());
-    assert!(app.queue_view.is_some(), "the Queue view stays up");
+    assert!(app.view.queue().is_some(), "the Queue view stays up");
     assert!(app.toast.as_ref().is_some_and(|(m, _)| m == "saved the queue (3 songs) as playlist My queue"));
     let lib = crate::playlists::dir();
     let saved = crate::m3u::Playlist::open(&lib.join("My queue.m3u8")).unwrap().tracks(|_| true).paths;
@@ -4655,12 +4768,12 @@ fn shift_c_clears_the_queue_and_the_selection_goes_back_to_the_top() {
     load_queue(&mut app, &songs);
     app.run(Action::Queue);
     key(&mut app, KeyCode::End);
-    assert_eq!(app.queue_view.as_ref().unwrap().selected, 2);
+    assert_eq!(app.view.queue().unwrap().selected, 2);
     key(&mut app, KeyCode::Char('c'));
     assert_eq!(app.status.queue.len(), 3);
     key(&mut app, KeyCode::Char('C'));
     assert!(app.status.queue.is_empty());
-    assert_eq!(app.queue_view.as_ref().unwrap().selected, 0);
+    assert_eq!(app.view.queue().unwrap().selected, 0);
     assert!(app.toast.as_ref().is_some_and(|(m, _)| m == "cleared the queue"));
     let _ = fs::remove_dir_all(&root);
 }
@@ -4745,9 +4858,7 @@ fn a_context_menu_opens_by_a_corner_at_the_click_in_whichever_direction_has_room
     use ratatui::layout::Rect;
     let area = Rect { x: 0, y: 0, width: 80, height: 24 };
     let menu = |n: usize, anchor| {
-        let items = (0..n)
-            .map(|i| MenuItem { label: format!("item {i}"), shortcut: "", action: Some(Action::Stop), checked: None, heading: false })
-            .collect();
+        let items = (0..n).map(|i| MenuItem { label: format!("item {i}"), shortcut: "", action: Some(Action::Stop), checked: None, heading: false }).collect();
         OpenMenu::new(items, anchor)
     };
     let click = |n: usize, col: u16, row: u16| {
@@ -4786,10 +4897,8 @@ fn a_right_click_menu_near_the_bottom_rises_instead_of_running_off_the_screen() 
     }
     let mut app = App::new(Some(root.join("Music")));
     app.navigate_to(&dir);
-    let item_ys = |app: &App| -> Vec<u16> {
-        app.hits.iter().filter(|h| matches!(h.target, Target::MenuItem(_))).map(|h| h.rect.y).collect()
-    };
-    let bottom_row = |app: &App| app.hits.iter().filter(|h| matches!(h.target, Target::Row { .. })).map(|h| h.rect).max_by_key(|r| r.y).unwrap();
+    let item_ys = |app: &App| -> Vec<u16> { app.drawn.hits.iter().filter(|h| matches!(h.target, Target::MenuItem(_))).map(|h| h.rect.y).collect() };
+    let bottom_row = |app: &App| app.drawn.hits.iter().filter(|h| matches!(h.target, Target::Row { .. })).map(|h| h.rect).max_by_key(|r| r.y).unwrap();
 
     key(&mut app, KeyCode::End);
     let screen = render(&mut app);
@@ -4821,7 +4930,7 @@ fn a_right_click_menu_near_the_bottom_rises_instead_of_running_off_the_screen() 
 
     key(&mut app, KeyCode::Home);
     render(&mut app);
-    let top = app.hits.iter().filter(|h| matches!(h.target, Target::Row { .. })).map(|h| h.rect).min_by_key(|r| r.y).unwrap();
+    let top = app.drawn.hits.iter().filter(|h| matches!(h.target, Target::Row { .. })).map(|h| h.rect).min_by_key(|r| r.y).unwrap();
     click_at(&mut app, top.x + 3, top.y, MouseButton::Right);
     render(&mut app);
     let ys = item_ys(&app);
@@ -4831,12 +4940,12 @@ fn a_right_click_menu_near_the_bottom_rises_instead_of_running_off_the_screen() 
 
     key(&mut app, KeyCode::Home);
     render_at(&mut app, 110, 50);
-    let top = app.hits.iter().filter(|h| matches!(h.target, Target::Row { .. })).map(|h| h.rect).min_by_key(|r| r.y).unwrap();
-    let mid = app.hits.iter().filter(|h| matches!(h.target, Target::Row { .. })).map(|h| h.rect).find(|r| r.y == top.y + 8).expect("a row in the middle");
+    let top = app.drawn.hits.iter().filter(|h| matches!(h.target, Target::Row { .. })).map(|h| h.rect).min_by_key(|r| r.y).unwrap();
+    let mid = app.drawn.hits.iter().filter(|h| matches!(h.target, Target::Row { .. })).map(|h| h.rect).find(|r| r.y == top.y + 8).expect("a row in the middle");
     let col = mid.x + mid.width - 2;
     click_at(&mut app, col, mid.y, MouseButton::Right);
     let screen = render_at(&mut app, 110, 50);
-    let rects: Vec<_> = app.hits.iter().filter(|h| matches!(h.target, Target::MenuItem(_))).map(|h| h.rect).collect();
+    let rects: Vec<_> = app.drawn.hits.iter().filter(|h| matches!(h.target, Target::MenuItem(_))).map(|h| h.rect).collect();
     assert_eq!(rects.len(), 8, "{screen}");
     assert!(rects.iter().all(|r| r.y > mid.y), "drops down, under the row clicked: {rects:?} click row {}", mid.y);
     assert!(rects.iter().all(|r| r.x + r.width <= col + 1 && r.x < col - 10), "opens to the left of the click: {rects:?} click at {col}");
@@ -4847,7 +4956,7 @@ fn a_right_click_menu_near_the_bottom_rises_instead_of_running_off_the_screen() 
     let col = row.x + row.width - 2;
     click_at(&mut app, col, row.y, MouseButton::Right);
     let screen = render(&mut app);
-    let rects: Vec<_> = app.hits.iter().filter(|h| matches!(h.target, Target::MenuItem(_))).map(|h| h.rect).collect();
+    let rects: Vec<_> = app.drawn.hits.iter().filter(|h| matches!(h.target, Target::MenuItem(_))).map(|h| h.rect).collect();
     assert_eq!(rects.len(), 8, "{screen}");
     assert!(rects.iter().all(|r| r.y < row.y && r.x + r.width <= col + 1 && r.x < col - 10), "{rects:?} click at {col},{}", row.y);
     assert!(!screen.contains('▲') && !screen.contains('▼'), "{screen}");
@@ -4870,7 +4979,7 @@ mod search_tests {
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
-    use crate::search::{fold, row_cells, trail_text, words, Search};
+    use crate::search::{Search, fold, row_cells, trail_text, words};
 
     const ROOT: &str = "/home/me/Music";
 
@@ -4998,7 +5107,25 @@ mod search_tests {
         s.select(3, 10);
         let (songs, from) = s.playlist().unwrap();
         let names: Vec<String> = songs.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
-        assert_eq!(names, ["Song 04.mp3", "Song 14.mp3", "Song 24.mp3", "Song 34.mp3", "Song 40.mp3", "Song 41.mp3", "Song 42.mp3", "Song 43.mp3", "Song 44.mp3", "Song 45.mp3", "Song 46.mp3", "Song 47.mp3", "Song 48.mp3", "Song 49.mp3"]);
+        assert_eq!(
+            names,
+            [
+                "Song 04.mp3",
+                "Song 14.mp3",
+                "Song 24.mp3",
+                "Song 34.mp3",
+                "Song 40.mp3",
+                "Song 41.mp3",
+                "Song 42.mp3",
+                "Song 43.mp3",
+                "Song 44.mp3",
+                "Song 45.mp3",
+                "Song 46.mp3",
+                "Song 47.mp3",
+                "Song 48.mp3",
+                "Song 49.mp3"
+            ]
+        );
         assert_eq!((from, songs[from].file_name().unwrap().to_string_lossy().into_owned()), (3, "Song 34.mp3".to_string()));
         find(&mut s, "zzz");
         s.step(5, 10);
@@ -5289,7 +5416,7 @@ fn search_is_driven_from_the_keyboard_and_letters_are_typed_not_obeyed() {
     wait_for_search(&mut app);
 
     type_text(&mut app, "q u n e p");
-    assert!(!app.quit && app.queue_view.is_none());
+    assert!(!app.quit && app.view.queue().is_none());
     assert_eq!(search_of(&app).query, "q u n e p");
     for _ in 0.."q u n e p".len() {
         key(&mut app, KeyCode::Backspace);
@@ -5399,8 +5526,8 @@ fn search_cells_dump() {
 
     let root = std::env::temp_dir().join(format!("urchin_search_render_{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
-    std::env::set_var("HOME", &root);
-    std::env::set_var("XDG_CONFIG_HOME", root.join("config"));
+    set_env("HOME", &root);
+    set_env("XDG_CONFIG_HOME", root.join("config"));
     let music = root.join("Music");
     for (folder, song) in [
         ("Rock/Pink Floyd/Wish You Were Here", "Pink Floyd - Shine on you crazy diamond"),
@@ -5462,9 +5589,8 @@ fn search_cells_dump() {
     };
 
     for name in &names {
-        let index = crate::theme::index_of(name)
-            .or_else(|| crate::theme::index_of(&name.replace('-', " ")))
-            .unwrap_or_else(|| panic!("no theme called {name}"));
+        let index =
+            crate::theme::index_of(name).or_else(|| crate::theme::index_of(&name.replace('-', " "))).unwrap_or_else(|| panic!("no theme called {name}"));
         let dir = format!("{out}/{}", name.to_lowercase().replace([' ', '-'], "_"));
         fs::create_dir_all(&dir).unwrap();
         let mut app = App::new(Some(music.clone()));
@@ -5479,10 +5605,10 @@ fn search_cells_dump() {
         };
 
         draw_at(&mut app, w, h);
-        let tap = app.tap.clone();
+        let tap = app.viz.tap.clone();
         let mut clock = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let (columns, segments) = (((w - 2 + 1) / 3) as usize, crate::ui::analyzer_rows(h, false) - 1);
-        run_analyzer(app.visuals.spectrum(), &tap, columns, segments, 0.0, 1.3, |t| (synth_music(t) * 2.2).clamp(-1.0, 1.0), &mut clock);
+        run_analyzer(app.viz.visuals.spectrum(), &tap, columns, segments, 0.0, 1.3, |t| (synth_music(t) * 2.2).clamp(-1.0, 1.0), &mut clock);
 
         click(&mut app, |t| *t == Target::Menu(1));
         draw_at(&mut app, w, h);
@@ -5530,8 +5656,8 @@ fn scope_cells_dump() {
     let _g = serial();
     let root = std::env::temp_dir().join(format!("urchin_scope_render_{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
-    std::env::set_var("HOME", &root);
-    std::env::set_var("XDG_CONFIG_HOME", root.join("config"));
+    set_env("HOME", &root);
+    set_env("XDG_CONFIG_HOME", root.join("config"));
     let album = root.join("Music/Rock/Pink Floyd/Wish You Were Here");
     fs::create_dir_all(&album).unwrap();
     for song in ["Shine on you crazy diamond", "Welcome to the machine", "Have a cigar", "Wish you were here"] {
@@ -5577,16 +5703,15 @@ fn scope_cells_dump() {
         }
     };
     for name in &names {
-        let index = crate::theme::index_of(name)
-            .or_else(|| crate::theme::index_of(&name.replace('-', " ")))
-            .unwrap_or_else(|| panic!("no theme called {name}"));
+        let index =
+            crate::theme::index_of(name).or_else(|| crate::theme::index_of(&name.replace('-', " "))).unwrap_or_else(|| panic!("no theme called {name}"));
         let dir = format!("{out}/{}", name.to_lowercase().replace([' ', '-'], "_"));
         fs::create_dir_all(&dir).unwrap();
         let mut app = App::new(Some(root.join("Music")));
         app.theme = index;
-        app.tap.set_rate(48_000);
+        app.viz.tap.set_rate(48_000);
         app.navigate_to(&album);
-        let tap = app.tap.clone();
+        let tap = app.viz.tap.clone();
         let mut t = 0.0f32;
         for (action, file) in [
             (Action::ToggleVisual(Visual::Oscilloscope), "oscilloscope"),
@@ -5647,14 +5772,14 @@ fn tagged_library() -> PathBuf {
         let wav = crate::library::wav_with_tags(&[("INAM", title), ("IART", artist), ("IPRD", album), ("IGNR", genre), ("IPRT", no)]);
         fs::write(misc.join(format!("{file}.wav")), wav).unwrap();
     }
-    std::env::set_var("XDG_CONFIG_HOME", root.join("config"));
+    set_env("XDG_CONFIG_HOME", root.join("config"));
     root
 }
 
 fn wait_for_library(app: &mut App) {
     for _ in 0..2000 {
         app.tick();
-        match &app.library {
+        match app.view.library() {
             Some(v) if !v.reading() => return,
             Some(_) => std::thread::sleep(std::time::Duration::from_millis(2)),
             None => panic!("the Library view is not open"),
@@ -5673,7 +5798,7 @@ fn open_library_view(root: &Path) -> App {
 }
 
 fn lib(app: &App) -> &crate::library::View {
-    app.library.as_ref().expect("the Library view is open")
+    app.view.library().expect("the Library view is open")
 }
 
 fn lib_row(app: &App, col: usize, name: &str) -> usize {
@@ -5697,7 +5822,7 @@ fn the_library_view_opens_from_the_menu_or_the_i_key_and_lists_the_tags_not_the_
     assert_eq!(app.menu_items(1)[item].shortcut, "I");
     click(&mut app, |t| *t == Target::MenuItem(item));
     let reading = render(&mut app);
-    assert!(app.library.is_some());
+    assert!(app.view.library().is_some());
     if lib(&app).reading() {
         assert!(reading.contains("Reading your music"), "{reading}");
     }
@@ -5712,13 +5837,13 @@ fn the_library_view_opens_from_the_menu_or_the_i_key_and_lists_the_tags_not_the_
     assert!(app.menu_items(1).iter().any(|i| i.action == Some(Action::Library) && i.checked == Some(true)));
 
     key(&mut app, KeyCode::Char('i'));
-    assert!(app.library.is_none());
+    assert!(app.view.library().is_none());
     key(&mut app, KeyCode::Char('i'));
-    assert!(app.library.is_some());
+    assert!(app.view.library().is_some());
     key(&mut app, KeyCode::Char('W'));
-    assert!(app.library.is_none() && app.queue_view.is_some());
+    assert!(app.view.library().is_none() && app.view.queue().is_some());
     key(&mut app, KeyCode::Char('i'));
-    assert!(app.library.is_some() && app.queue_view.is_none());
+    assert!(app.view.library().is_some() && app.view.queue().is_none());
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -5761,7 +5886,7 @@ fn the_library_view_is_driven_from_the_keyboard_alone() {
     key(&mut app, KeyCode::Backspace);
     assert_eq!(lib(&app).focus, 2, "Backspace in the songs goes back to the columns");
     key(&mut app, KeyCode::Backspace);
-    assert!(app.library.is_none(), "Backspace in the columns goes back to the folders");
+    assert!(app.view.library().is_none(), "Backspace in the columns goes back to the folders");
 
     key(&mut app, KeyCode::Char('i'));
     wait_for_library(&mut app);
@@ -5777,7 +5902,7 @@ fn the_library_view_is_driven_from_the_keyboard_alone() {
     assert_eq!(app.engine.plays_sent(), plays + 1);
     wait_for_queue(&mut app, 4);
     key(&mut app, KeyCode::Esc);
-    assert!(app.library.is_none());
+    assert!(app.view.library().is_none());
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -5821,7 +5946,7 @@ fn the_library_view_works_with_the_mouse() {
     render(&mut app);
     let show = labels.iter().position(|l| l == "Show in Folder").unwrap();
     click(&mut app, |t| *t == Target::MenuItem(show));
-    assert!(app.library.is_none(), "Show in Folder leaves the Library");
+    assert!(app.view.library().is_none(), "Show in Folder leaves the Library");
     assert_eq!(app.current_dir(), root.join("Music/misc"));
     assert_eq!(app.selected_entry().map(|e| e.name.clone()), Some("f5.wav".to_string()), "the Pixies song is highlighted");
     let _ = fs::remove_dir_all(&root);
@@ -5901,11 +6026,11 @@ fn search_in_the_library_matches_tags_and_shows_where_a_song_sits() {
     let plays = app.engine.plays_sent();
     key(&mut app, KeyCode::Enter);
     assert_eq!(app.engine.plays_sent(), plays + 1);
-    assert!(app.library.is_some(), "the Library stays where it was");
+    assert!(app.view.library().is_some(), "the Library stays where it was");
 
     key(&mut app, KeyCode::Esc);
     key(&mut app, KeyCode::Esc);
-    assert!(app.library.is_none());
+    assert!(app.view.library().is_none());
     key(&mut app, KeyCode::Char('/'));
     wait_for_search(&mut app);
     assert!(!search_of(&app).by_tags());
@@ -5942,7 +6067,7 @@ fn the_library_view_fits_small_windows_and_an_empty_music_folder() {
     let empty = std::env::temp_dir().join(format!("urchin_test_empty_{}", std::process::id()));
     let _ = fs::remove_dir_all(&empty);
     fs::create_dir_all(empty.join("Music")).unwrap();
-    std::env::set_var("XDG_CONFIG_HOME", empty.join("config"));
+    set_env("XDG_CONFIG_HOME", empty.join("config"));
     let mut app = open_library_view(&empty);
     let screen = render(&mut app);
     assert!(screen.contains("No songs found"), "{screen}");
@@ -5950,7 +6075,7 @@ fn the_library_view_fits_small_windows_and_an_empty_music_folder() {
         key(&mut app, code);
         render(&mut app);
     }
-    assert!(app.library.is_some());
+    assert!(app.view.library().is_some());
     let _ = fs::remove_dir_all(&empty);
 }
 
@@ -5966,8 +6091,8 @@ fn library_cells_dump() {
 
     let root = std::env::temp_dir().join(format!("urchin_library_render_{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
-    std::env::set_var("HOME", &root);
-    std::env::set_var("XDG_CONFIG_HOME", root.join("config"));
+    set_env("HOME", &root);
+    set_env("XDG_CONFIG_HOME", root.join("config"));
     let music = root.join("Music");
     for (folder, file, title, artist, album, genre, no) in [
         ("Rock/Pink Floyd/Wish You Were Here", "01", "Shine On You Crazy Diamond (Parts I-V)", "Pink Floyd", "Wish You Were Here", "Rock", "1"),
@@ -6039,9 +6164,8 @@ fn library_cells_dump() {
     };
 
     for name in &names {
-        let index = crate::theme::index_of(name)
-            .or_else(|| crate::theme::index_of(&name.replace('-', " ")))
-            .unwrap_or_else(|| panic!("no theme called {name}"));
+        let index =
+            crate::theme::index_of(name).or_else(|| crate::theme::index_of(&name.replace('-', " "))).unwrap_or_else(|| panic!("no theme called {name}"));
         let dir = format!("{out}/{}", name.to_lowercase().replace([' ', '-'], "_"));
         fs::create_dir_all(&dir).unwrap();
         let mut app = App::new(Some(music.clone()));
@@ -6055,10 +6179,10 @@ fn library_cells_dump() {
         };
 
         draw_at(&mut app, w, h);
-        let tap = app.tap.clone();
+        let tap = app.viz.tap.clone();
         let mut clock = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let (columns, segments) = (((w - 2 + 1) / 3) as usize, crate::ui::analyzer_rows(h, false) - 1);
-        run_analyzer(app.visuals.spectrum(), &tap, columns, segments, 0.0, 1.3, |t| (synth_music(t) * 2.2).clamp(-1.0, 1.0), &mut clock);
+        run_analyzer(app.viz.visuals.spectrum(), &tap, columns, segments, 0.0, 1.3, |t| (synth_music(t) * 2.2).clamp(-1.0, 1.0), &mut clock);
 
         click(&mut app, |t| *t == Target::Menu(1));
         draw_at(&mut app, w, h);
@@ -6067,11 +6191,11 @@ fn library_cells_dump() {
         app.on_mouse(MouseEvent { kind: MouseEventKind::Moved, column: item.x + 3, row: item.y, modifiers: KeyModifiers::NONE });
         scene(&mut app, "1_playback_menu");
 
-        app.library = Some(crate::library::View::reading_at(1_204, 5_000));
+        app.view = View::Library(crate::library::View::reading_at(1_204, 5_000));
         app.menu = None;
         scene(&mut app, "2_reading");
 
-        app.library = None;
+        app.view = View::Folders;
         key(&mut app, KeyCode::Char('i'));
         wait_for_library(&mut app);
         scene(&mut app, "3_opened");
@@ -6113,12 +6237,7 @@ fn library_cells_dump() {
 }
 
 fn folder_order(app: &App) -> Vec<String> {
-    app.levels[app.focus]
-        .entries
-        .iter()
-        .filter(|e| e.kind == crate::fsx::Kind::Track)
-        .map(|e| e.name[..2].to_string())
-        .collect()
+    app.folders.levels[app.folders.focus].entries.iter().filter(|e| e.kind == crate::fsx::Kind::Track).map(|e| e.name[..2].to_string()).collect()
 }
 
 #[test]
@@ -6130,23 +6249,23 @@ fn songs_in_a_folder_can_be_reordered_and_the_order_is_remembered() {
     app.restore_order();
     app.navigate_to(&album);
     render(&mut app);
-    let col = app.focus;
+    let col = app.folders.focus;
     assert_eq!(folder_order(&app), ["01", "02", "10"]);
 
     click(&mut app, |t| *t == Target::Row { col, row: 0 });
     app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
     assert_eq!(folder_order(&app), ["02", "01", "10"]);
-    assert_eq!(app.levels[col].selected, Some(1));
+    assert_eq!(app.folders.levels[col].selected, Some(1));
     key(&mut app, KeyCode::Char('J'));
     key(&mut app, KeyCode::Char('J'));
     assert_eq!(folder_order(&app), ["02", "10", "01"]);
-    assert_eq!(app.levels[col].selected, Some(2));
+    assert_eq!(app.folders.levels[col].selected, Some(2));
 
     app.on_key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT));
     key(&mut app, KeyCode::Char('K'));
     key(&mut app, KeyCode::Char('K'));
     assert_eq!(folder_order(&app), ["01", "02", "10"]);
-    assert_eq!(app.levels[col].selected, Some(0));
+    assert_eq!(app.folders.levels[col].selected, Some(0));
 
     let labels = |app: &App| app.menu.as_ref().unwrap().items.iter().map(|i| i.label.clone()).collect::<Vec<_>>();
     render(&mut app);
@@ -6170,8 +6289,8 @@ fn songs_in_a_folder_can_be_reordered_and_the_order_is_remembered() {
     app.on_mouse(at(MouseEventKind::Drag(MouseButton::Left), last));
     app.on_mouse(at(MouseEventKind::Up(MouseButton::Left), last));
     assert_eq!(folder_order(&app), ["01", "10", "02"]);
-    assert_eq!(app.levels[col].selected, Some(2));
-    assert!(app.drag.is_none());
+    assert_eq!(app.folders.levels[col].selected, Some(2));
+    assert!(app.pointer.drag.is_none());
     render(&mut app);
     click(&mut app, |t| *t == Target::Row { col, row: 1 });
     assert_eq!(folder_order(&app), ["01", "10", "02"]);
@@ -6184,8 +6303,8 @@ fn songs_in_a_folder_can_be_reordered_and_the_order_is_remembered() {
 
     again.navigate_to(album.parent().unwrap());
     render(&mut again);
-    let row = row_named(&again, again.focus, "Complete Discography");
-    let pcol = again.focus;
+    let row = row_named(&again, again.folders.focus, "Complete Discography");
+    let pcol = again.folders.focus;
     click(&mut again, |t| *t == Target::Row { col: pcol, row });
     again.run(Action::PlaySelection);
     wait_for_queue(&mut again, 3);
@@ -6248,11 +6367,7 @@ fn feed_music(tap: &crate::spectrum::Tap, from: &mut u64, ms: u64, loud: bool) {
         let t = *from as f32 / rate as f32;
         let beat = (*from / (rate / 20)).wrapping_mul(2_654_435_761) % 1000;
         let a = 0.1 + 0.8 * beat as f32 / 1000.0;
-        let x = if loud {
-            0.3 * a * (TAU * 60.0 * t).sin() + 0.2 * (1.0 - a) * (TAU * 1_000.0 * t).sin() + 0.15 * a * (TAU * 6_000.0 * t).sin()
-        } else {
-            0.0
-        };
+        let x = if loud { 0.3 * a * (TAU * 60.0 * t).sin() + 0.2 * (1.0 - a) * (TAU * 1_000.0 * t).sin() + 0.15 * a * (TAU * 6_000.0 * t).sin() } else { 0.0 };
         w.push(x);
         *from += 1;
     }
@@ -6284,7 +6399,7 @@ fn a_pause_freezes_every_visualizer_and_a_lost_output_does_not() {
         let mut app = App::new(Some(root.join("Music")));
         app.settings.analyzer = true;
         app.settings.visual = visual;
-        app.tap.set_rate(48_000);
+        app.viz.tap.set_rate(48_000);
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while !app.engine.caught_up(&app.engine.status()) && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
@@ -6293,7 +6408,7 @@ fn a_pause_freezes_every_visualizer_and_a_lost_output_does_not() {
         app.status.queue = Arc::new(vec![song.clone()]);
         app.status.index = 0;
         let mut at = 0u64;
-        let tap = app.tap.clone();
+        let tap = app.viz.tap.clone();
         let slot = ui::Layout::new(ratatui::layout::Rect::new(0, 0, 90, 30), app.settings.flipped, true).analyzer;
         assert!(slot.height > 0);
         let mut step = |app: &mut App, loud: bool| {
@@ -6387,7 +6502,7 @@ fn albums_library() -> (PathBuf, PathBuf) {
         let wav = crate::library::wav_with_tags(&[("INAM", file), ("IART", "Someone"), ("IPRD", album)]);
         fs::write(rock.join(format!("C/{file}.wav")), wav).unwrap();
     }
-    std::env::set_var("XDG_CONFIG_HOME", root.join("config"));
+    set_env("XDG_CONFIG_HOME", root.join("config"));
     (root, rock)
 }
 
@@ -6483,7 +6598,7 @@ fn shuffle_albums_mixes_whole_albums_and_next_album_skips_the_rest() {
 
 #[test]
 fn pane_widths_keep_every_pane_usable() {
-    use crate::ui::{pane_widths, split_at, MIN_PANE_W};
+    use crate::ui::{MIN_PANE_W, pane_widths, split_at};
     assert_eq!(pane_widths(90, &[500]), [45, 45]);
     assert_eq!(pane_widths(90, &[0]), [MIN_PANE_W, 90 - MIN_PANE_W]);
     assert_eq!(pane_widths(90, &[1000]), [90 - MIN_PANE_W, MIN_PANE_W]);
@@ -6504,7 +6619,7 @@ fn dragging_pane_dividers_and_the_resize_keys() {
     let mut app = App::new(Some(root.join("Music")));
     let (w, h) = (90, 30);
     let ev = |kind, x: u16, y: u16| MouseEvent { kind, column: x, row: y, modifiers: KeyModifiers::NONE };
-    let left_w = |app: &App| app.hits.iter().find(|h| matches!(h.target, Target::Column(_))).unwrap().rect.width;
+    let left_w = |app: &App| app.drawn.hits.iter().find(|h| matches!(h.target, Target::Column(_))).unwrap().rect.width;
     let screen = render_at(&mut app, w, h);
     println!("{screen}");
     let d = rect_of(&app, |t| *t == Target::Divider(crate::app::Divider::Folders));
@@ -6549,50 +6664,50 @@ fn dragging_pane_dividers_and_the_resize_keys() {
     render_at(&mut app, w, h);
     assert_eq!(left_w(&app), 45);
 
-    let auto = app.analyzer_rect.height;
+    let auto = app.drawn.analyzer.height;
     let v = rect_of(&app, |t| *t == Target::Divider(crate::app::Divider::Visual));
-    assert_eq!(v.y, app.analyzer_rect.y + auto);
+    assert_eq!(v.y, app.drawn.analyzer.y + auto);
     app.on_mouse(ev(MouseEventKind::Down(MouseButton::Left), 20, v.y));
     assert_eq!(app.pointer_shape(), "row-resize");
     app.on_mouse(ev(MouseEventKind::Drag(MouseButton::Left), 20, v.y - 4));
     app.on_mouse(ev(MouseEventKind::Up(MouseButton::Left), 20, v.y - 4));
     let screen = render_at(&mut app, w, h);
     println!("{screen}");
-    assert_eq!(app.analyzer_rect.height, auto - 4);
+    assert_eq!(app.drawn.analyzer.height, auto - 4);
     assert_eq!(app.pointer_shape(), "default", "let go away from it");
     app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT));
     app.on_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::ALT));
     render_at(&mut app, w, h);
-    assert_eq!(app.analyzer_rect.height, auto - 2);
+    assert_eq!(app.drawn.analyzer.height, auto - 2);
     app.on_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::ALT));
     render_at(&mut app, w, h);
-    assert_eq!(app.analyzer_rect.height, auto - 3);
+    assert_eq!(app.drawn.analyzer.height, auto - 3);
     for _ in 0..40 {
         app.on_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
     }
     render_at(&mut app, w, h);
-    assert_eq!(app.analyzer_rect.height, 5);
+    assert_eq!(app.drawn.analyzer.height, 5);
     for _ in 0..40 {
         app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT));
     }
     let screen = render_at(&mut app, w, h);
     println!("{screen}");
-    assert_eq!(app.panes_rect.height, 5);
+    assert_eq!(app.drawn.panes.height, 5);
 
     app.run(Action::SetFlipped(true));
     app.settings.visual_rows = 0;
     render_at(&mut app, w, h);
-    let auto = app.analyzer_rect.height;
+    let auto = app.drawn.analyzer.height;
     let v = rect_of(&app, |t| *t == Target::Divider(crate::app::Divider::Visual));
-    assert_eq!(v.y + 1, app.analyzer_rect.y, "the panes' bottom border");
+    assert_eq!(v.y + 1, app.drawn.analyzer.y, "the panes' bottom border");
     app.on_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
     render_at(&mut app, w, h);
-    assert_eq!(app.analyzer_rect.height, auto + 1);
+    assert_eq!(app.drawn.analyzer.height, auto + 1);
     app.on_mouse(ev(MouseEventKind::Down(MouseButton::Left), 20, v.y - 1));
     app.on_mouse(ev(MouseEventKind::Drag(MouseButton::Left), 20, v.y + 2));
     app.on_mouse(ev(MouseEventKind::Up(MouseButton::Left), 20, v.y + 2));
     render_at(&mut app, w, h);
-    assert_eq!(app.analyzer_rect.height, auto - 2);
+    assert_eq!(app.drawn.analyzer.height, auto - 2);
     app.run(Action::SetFlipped(false));
 
     app.settings.visual_rows = 0;
@@ -6635,11 +6750,11 @@ fn ticking_rows_with_the_mouse_and_x_and_acting_on_them() {
     let mut app = App::new(Some(root.join("Music")));
     render(&mut app);
     app.navigate_to(&album);
-    let col = app.focus;
+    let col = app.folders.focus;
     let screen = render(&mut app);
     println!("{screen}");
-    let row = |app: &App, name: &str| app.levels[col].entries.iter().position(|e| e.name.starts_with(name)).unwrap();
-    let ticked = |app: &App| app.levels[col].marks.sorted();
+    let row = |app: &App, name: &str| app.folders.levels[col].entries.iter().position(|e| e.name.starts_with(name)).unwrap();
+    let ticked = |app: &App| app.folders.levels[col].marks.sorted();
 
     app.select(col, row(&app, "01"));
     let (r02, r04) = (row(&app, "02"), row(&app, "04"));
@@ -6647,7 +6762,7 @@ fn ticking_rows_with_the_mouse_and_x_and_acting_on_them() {
     render(&mut app);
     click(&mut app, |t| *t == Target::Tick(TickRow::Folder { col, row: r04 }));
     assert_eq!(ticked(&app), [r02, r04]);
-    assert_eq!(app.levels[col].selected, Some(row(&app, "01")));
+    assert_eq!(app.folders.levels[col].selected, Some(row(&app, "01")));
     let screen = render(&mut app);
     println!("{screen}");
     assert!(screen.contains("· 2 ticked"), "{screen}");
@@ -6670,7 +6785,7 @@ fn ticking_rows_with_the_mouse_and_x_and_acting_on_them() {
     key(&mut app, KeyCode::Esc);
 
     app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
-    let order: Vec<String> = app.levels[col].entries.iter().map(|e| e.name[..2].to_string()).collect();
+    let order: Vec<String> = app.folders.levels[col].entries.iter().map(|e| e.name[..2].to_string()).collect();
     assert_eq!(order, ["01", "05", "02", "04", "10"]);
     assert_eq!(ticked(&app), [row(&app, "02"), row(&app, "04")]);
 
@@ -6690,7 +6805,7 @@ fn ticking_rows_with_the_mouse_and_x_and_acting_on_them() {
 
     app.select(col, 0);
     key(&mut app, KeyCode::Char('x'));
-    assert_eq!(app.levels[col].selected, Some(1));
+    assert_eq!(app.folders.levels[col].selected, Some(1));
     key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::Char('X'));
@@ -6729,7 +6844,7 @@ fn ticking_rows_with_the_mouse_and_x_and_acting_on_them() {
     key(&mut app, KeyCode::Char('a'));
     let i = app.menu.as_ref().unwrap().items.iter().position(|it| it.label == "Picked").unwrap();
     let action = app.menu.as_ref().unwrap().items[i].action.clone().unwrap();
-    assert!(matches!(action, Action::AddManyToPlaylist { .. }));
+    assert!(matches!(&action, Action::AddToPlaylist { songs, .. } if songs.len() == 2));
     app.run(action);
     let pl = crate::m3u::Playlist::open(&playlist).unwrap();
     assert_eq!(names_of(&pl.tracks(crate::fsx::is_audio).paths), ["01", "05"]);
@@ -6755,6 +6870,22 @@ fn ticking_rows_with_the_mouse_and_x_and_acting_on_them() {
     let _ = fs::remove_dir_all(&root);
 }
 
+#[cfg(unix)]
+#[test]
+fn folders_it_makes_are_for_this_user_only_and_ones_that_exist_keep_their_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let root = std::env::temp_dir().join(format!("urchin_modes_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let mine = root.join("config").join("urchin");
+    crate::fsx::write_atomic(&mine.join("a.json"), b"{}").unwrap();
+    assert_eq!((mode(&root.join("config")), mode(&mine)), (0o700, 0o700));
+    fs::set_permissions(&mine, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::fsx::write_atomic(&mine.join("b.json"), b"{}").unwrap();
+    assert_eq!(mode(&mine), 0o755);
+    let _ = fs::remove_dir_all(&root);
+}
+
 #[test]
 fn ticking_songs_of_a_playlist() {
     use crate::app::TickRow;
@@ -6763,13 +6894,11 @@ fn ticking_songs_of_a_playlist() {
     let (_, songs) = album_songs(&root);
     let mut app = App::new(Some(root.join("Music")));
     let playlist = crate::playlists::create_in("Three", &crate::playlists::dir()).unwrap();
-    for s in &songs {
-        crate::playlists::add_song(&playlist, s).unwrap();
-    }
+    crate::playlists::add_songs(&playlist, &songs).unwrap();
     app.run(Action::Playlists);
     render(&mut app);
     click(&mut app, |t| *t == Target::Tick(TickRow::Playlist(2)));
-    assert!(app.playlists.as_ref().unwrap().on_songs);
+    assert!(app.view.playlists().unwrap().on_songs);
     key(&mut app, KeyCode::Char('x'));
     let screen = render(&mut app);
     println!("{screen}");
@@ -6779,9 +6908,9 @@ fn ticking_songs_of_a_playlist() {
     assert_eq!(queue_order(&app), ["01", "10"]);
     app.engine.stop();
     key(&mut app, KeyCode::Esc);
-    assert!(app.playlists.is_some() && app.tick_count() == 0);
+    assert!(app.view.playlists().is_some() && app.tick_count() == 0);
     key(&mut app, KeyCode::Esc);
-    assert!(app.playlists.is_none());
+    assert!(app.view.playlists().is_none());
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -6853,9 +6982,9 @@ fn your_own_presets_are_saved_named_picked_updated_renamed_and_deleted() {
     key(&mut app, KeyCode::Esc);
 
     play(&mut app, &z);
-    app.run(Action::EqPreset(id as usize));
+    app.run(Action::EqPreset(id));
     play(&mut app, &b);
-    app.run(Action::EqPreset(id as usize));
+    app.run(Action::EqPreset(id));
     assert_eq!(app.eq_store.lock().unwrap().source(&c), Source::Folder(id));
     assert_eq!(curve(&app, &c).gains, shaped.gains);
     play(&mut app, &z);
@@ -6946,7 +7075,7 @@ fn write_tone(path: &Path, freq: f32) {
 
 #[test]
 fn eq_follows_a_song_or_folder_that_was_moved_or_renamed() {
-    use crate::eq::{preset_name, Store, PRESET_COUNT};
+    use crate::eq::{PRESET_COUNT, Store, preset_name};
     let _g = serial();
     let root = library();
     let album = root.join("Music/rock/Band/Album");
@@ -6984,7 +7113,7 @@ fn eq_follows_a_song_or_folder_that_was_moved_or_renamed() {
     let own = app.eq_store.lock().unwrap().get(&songs[0]);
     settle(&mut app, &|a| !a.eq_store.lock().unwrap().wants_print(&songs[0]));
     play(&mut app, &songs[1]);
-    app.run(Action::EqPreset(rnb));
+    app.run(Action::EqPreset(rnb as u8));
     settle(&mut app, &|a| {
         let s = a.eq_store.lock().unwrap();
         !s.wants_folder_prints(&album) && !s.wants_print(&songs[1])
@@ -7046,14 +7175,15 @@ fn eq_files_from_before_fingerprints_still_load_and_an_unplugged_drive_keeps_its
     let offline = Path::new("/Volumes/Urchin_No_Such_Drive/music/a.flac");
     s.set(offline, curve);
     s.set_print(offline, "aa".repeat(16));
-    assert!(!s.has_lost_songs());
+    let lost = |s: &crate::eq::Store| s.printed_songs().iter().any(|p| crate::eq::gone(p));
+    assert!(!lost(&s));
     assert!(!s.relink_song(&root.join("copy.flac"), &"aa".repeat(16)));
     let here = root.join("Music/x.flac");
     fs::create_dir_all(here.parent().unwrap()).unwrap();
     fs::write(root.join("Music/keep.txt"), b"x").unwrap();
     s.set(&here, curve);
     s.set_print(&here, "bb".repeat(16));
-    assert!(s.has_lost_songs());
+    assert!(lost(&s));
     assert!(s.relink_song(&root.join("Music/renamed.flac"), &"bb".repeat(16)));
     assert!(s.has(&root.join("Music/renamed.flac")) && !s.has(&here));
     let _ = fs::remove_dir_all(&root);
@@ -7065,11 +7195,15 @@ fn fingerprints_an_older_decoder_made_are_made_again_once() {
     let _g = serial();
     let root = library();
     let album = root.join("Music/rock/Band/Album");
-    let songs: Vec<PathBuf> = [440.0, 550.0].iter().enumerate().map(|(i, &f)| {
-        let p = album.join(format!("0{} - song.wav", i + 1));
-        write_tone(&p, f);
-        p
-    }).collect();
+    let songs: Vec<PathBuf> = [440.0, 550.0]
+        .iter()
+        .enumerate()
+        .map(|(i, &f)| {
+            let p = album.join(format!("0{} - song.wav", i + 1));
+            write_tone(&p, f);
+            p
+        })
+        .collect();
     let gone = root.join("Music/rock/Band/Album/09 - moved away.wav");
     let config = crate::settings::config_dir();
     fs::create_dir_all(&config).unwrap();
@@ -7077,15 +7211,10 @@ fn fingerprints_an_older_decoder_made_are_made_again_once() {
     let old = "0".repeat(32);
     fs::write(
         config.join("equalizer.json"),
-        format!(
-            r#"{{"{}":{{{curve},"print":"{old}"}},"{}":{{{curve},"print":"{old}"}}}}"#,
-            songs[0].display(),
-            gone.display()
-        ),
+        format!(r#"{{"{}":{{{curve},"print":"{old}"}},"{}":{{{curve},"print":"{old}"}}}}"#, songs[0].display(), gone.display()),
     )
     .unwrap();
-    fs::write(config.join("equalizer_folders.json"), format!(r#"{{"{}":{{"preset":13,"prints":["{old}"]}}}}"#, album.display()))
-        .unwrap();
+    fs::write(config.join("equalizer_folders.json"), format!(r#"{{"{}":{{"preset":13,"prints":["{old}"]}}}}"#, album.display())).unwrap();
 
     let store = std::sync::Mutex::new(Store::load());
     assert_eq!(store.lock().unwrap().stale_prints(), (vec![songs[0].clone()], vec![album.clone()]));
@@ -7098,8 +7227,7 @@ fn fingerprints_an_older_decoder_made_are_made_again_once() {
     assert_eq!(here["print_version"], crate::fingerprint::VERSION);
     let away = &songs_json[gone.to_str().unwrap()];
     assert_eq!((away["print"].as_str(), away["print_version"].as_u64()), (Some(old.as_str()), Some(1)));
-    let folders_json: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(config.join("equalizer_folders.json")).unwrap()).unwrap();
+    let folders_json: serde_json::Value = serde_json::from_str(&fs::read_to_string(config.join("equalizer_folders.json")).unwrap()).unwrap();
     let folder = &folders_json[album.to_str().unwrap()];
     let expected: Vec<String> = songs.iter().map(|p| crate::fingerprint::of(p).unwrap()).collect();
     assert_eq!(folder["prints"], serde_json::json!(expected));
@@ -7142,7 +7270,7 @@ fn the_queue_comes_back_paused_where_it_was_left_off() {
     assert!(screen.contains("I Don't Wanna Hear It"), "{screen}");
     assert!(screen.contains("0:00"), "the place in the song is shown: {screen}");
     app.run(Action::Queue);
-    assert_eq!(app.queue_view.as_ref().unwrap().selected, 1);
+    assert_eq!(app.view.queue().unwrap().selected, 1);
     app.save_on_exit();
     assert_eq!(Settings::load().resume, Some(Resume { song: songs[1].clone(), index: 1, seconds: 0.7 }));
     drop(app);
@@ -7195,7 +7323,7 @@ fn when_a_folder_ends_the_next_folder_follows_on() {
     let mut app = App::new(Some(lib.clone()));
     app.navigate_to(&lib.join("punk/A"));
     render(&mut app);
-    let col = app.focus;
+    let col = app.folders.focus;
     let row = row_named(&app, col, "Album 1");
     click(&mut app, |t| *t == Target::Row { col, row });
     app.run(Action::PlaySelection);
@@ -7236,10 +7364,13 @@ fn when_a_folder_ends_the_next_folder_follows_on() {
         app.status.queue.len()
     };
     assert_eq!(count_after(&mut app, &|a| a.settings.repeat = Repeat::All), 2);
-    assert_eq!(count_after(&mut app, &|a| {
-        a.settings.repeat = Repeat::Off;
-        a.run(Action::ToggleContinue);
-    }), 2);
+    assert_eq!(
+        count_after(&mut app, &|a| {
+            a.settings.repeat = Repeat::Off;
+            a.run(Action::ToggleContinue);
+        }),
+        2
+    );
     assert!(!crate::settings::Settings::load().continue_folders, "the setting is kept");
     assert!(app.menu_items(1).iter().any(|i| i.label == "Continue Into Next Folder" && i.checked == Some(false)));
     let _ = fs::remove_dir_all(&root);
@@ -7253,7 +7384,7 @@ fn show_in_the_file_manager_and_copy_path_are_on_every_songs_menu() {
     let mut app = App::new(Some(root.join("Music")));
     app.navigate_to(&album);
     render(&mut app);
-    let col = app.focus;
+    let col = app.folders.focus;
     let row = row_named(&app, col, "02 - I Don't Wanna Hear It.wav");
     let r = rect_of(&app, |t| *t == Target::Row { col, row });
     click_at(&mut app, r.x + 6, r.y, MouseButton::Right);
@@ -7269,7 +7400,7 @@ fn show_in_the_file_manager_and_copy_path_are_on_every_songs_menu() {
     app.osc_out.clear();
 
     let ssh = std::env::var_os("SSH_CONNECTION");
-    std::env::set_var("SSH_CONNECTION", "10.0.0.2 51000 10.0.0.3 22");
+    set_env("SSH_CONNECTION", "10.0.0.2 51000 10.0.0.3 22");
     app.run(Action::Reveal(songs[1].clone()));
     for _ in 0..200 {
         app.tick();
@@ -7279,16 +7410,16 @@ fn show_in_the_file_manager_and_copy_path_are_on_every_songs_menu() {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     match ssh {
-        Some(v) => std::env::set_var("SSH_CONNECTION", v),
-        None => std::env::remove_var("SSH_CONNECTION"),
+        Some(v) => set_env("SSH_CONNECTION", v),
+        None => clear_env("SSH_CONNECTION"),
     }
     assert_eq!(app.osc_out, [crate::reveal::clipboard_escape(&songs[1].to_string_lossy())]);
     assert!(app.toast.as_ref().unwrap().0.starts_with("no desktop here to show it on; copied the path: "), "{:?}", app.toast);
 
     app.navigate_to(album.parent().unwrap());
     render(&mut app);
-    let row = row_named(&app, app.focus, "Complete Discography");
-    let r = rect_of(&app, |t| *t == Target::Row { col: app.focus, row });
+    let row = row_named(&app, app.folders.focus, "Complete Discography");
+    let r = rect_of(&app, |t| *t == Target::Row { col: app.folders.focus, row });
     click_at(&mut app, r.x + 6, r.y, MouseButton::Right);
     assert!(app.menu.as_ref().unwrap().items.iter().any(|i| i.label == show), "folders too");
     let _ = fs::remove_dir_all(&root);
@@ -7304,8 +7435,8 @@ mod config_folder_tests {
             let saved = pairs.iter().map(|(k, _)| (*k, std::env::var_os(k))).collect();
             for (k, v) in pairs {
                 match v {
-                    Some(v) => std::env::set_var(k, v),
-                    None => std::env::remove_var(k),
+                    Some(v) => set_env(k, v),
+                    None => clear_env(k),
                 }
             }
             Env(saved)
@@ -7315,8 +7446,8 @@ mod config_folder_tests {
         fn drop(&mut self) {
             for (k, v) in &self.0 {
                 match v {
-                    Some(v) => std::env::set_var(k, v),
-                    None => std::env::remove_var(k),
+                    Some(v) => set_env(k, v),
+                    None => clear_env(k),
                 }
             }
         }
@@ -7413,11 +7544,11 @@ fn a_song_renamed_outside_urchin_shows_up_and_keeps_the_highlight() {
     let album = root.join("Music/punk/hardcore/Minor Threat/Complete Discography");
     let mut app = App::new(Some(album.clone()));
     app.check_folders();
-    let names = |app: &App| app.levels[0].entries.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
-    let at = |app: &App, n: &str| app.levels[0].entries.iter().position(|e| e.name.starts_with(n));
+    let names = |app: &App| app.folders.levels[0].entries.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+    let at = |app: &App, n: &str| app.folders.levels[0].entries.iter().position(|e| e.name.starts_with(n));
     let i = at(&app, "02").unwrap();
-    app.levels[0].selected = Some(i);
-    app.levels[0].marks.set(i, true);
+    app.folders.levels[0].selected = Some(i);
+    app.folders.levels[0].marks.set(i, true);
     std::thread::sleep(std::time::Duration::from_millis(20));
     fs::rename(album.join("02 - I Don't Wanna Hear It.wav"), album.join("99 - I Dont Wanna Hear It (fixed).wav")).unwrap();
     assert!(names(&app).iter().any(|n| n.starts_with("02")));
@@ -7425,14 +7556,14 @@ fn a_song_renamed_outside_urchin_shows_up_and_keeps_the_highlight() {
     assert!(!names(&app).iter().any(|n| n.starts_with("02")), "{:?}", names(&app));
     let j = at(&app, "99").expect("new name listed");
     assert_ne!(i, j, "the new name sorts elsewhere");
-    assert_eq!(app.levels[0].selected, Some(j), "the highlight followed the rename");
-    assert!(app.levels[0].marks.contains(&j) && app.levels[0].marks.len() == 1, "the tick followed it too");
+    assert_eq!(app.folders.levels[0].selected, Some(j), "the highlight followed the rename");
+    assert!(app.folders.levels[0].marks.contains(&j) && app.folders.levels[0].marks.len() == 1, "the tick followed it too");
 
     std::thread::sleep(std::time::Duration::from_millis(20));
     fs::copy(album.join("01 - Filler.wav"), album.join("05 - New.wav")).unwrap();
     app.check_folders();
     assert!(at(&app, "05").is_some(), "{:?}", names(&app));
-    assert!(app.levels[0].entries[app.levels[0].selected.unwrap()].name.starts_with("99 - "), "highlight still on the renamed song");
+    assert!(app.folders.levels[0].entries[app.folders.levels[0].selected.unwrap()].name.starts_with("99 - "), "highlight still on the renamed song");
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -7442,7 +7573,7 @@ fn folders_are_only_watched_after_show_in_finder_until_you_come_back() {
     let root = library();
     let album = root.join("Music/punk/hardcore/Minor Threat/Complete Discography");
     let mut app = App::new(Some(album.clone()));
-    let has = |app: &App, n: &str| app.levels[0].entries.iter().any(|e| e.name.starts_with(n));
+    let has = |app: &App, n: &str| app.folders.levels[0].entries.iter().any(|e| e.name.starts_with(n));
     let later = || std::thread::sleep(std::time::Duration::from_millis(1100));
     fs::copy(album.join("01 - Filler.wav"), album.join("05 - A.wav")).unwrap();
     later();
@@ -7469,17 +7600,17 @@ fn a_folder_renamed_outside_urchin_while_you_are_in_it_follows_the_new_name() {
     let _g = serial();
     let root = library();
     let mut app = App::new(Some(root.join("Music/punk")));
-    let i = app.levels[0].entries.iter().position(|e| e.name == "hardcore").unwrap();
+    let i = app.folders.levels[0].entries.iter().position(|e| e.name == "hardcore").unwrap();
     app.select(0, i);
-    assert_eq!(app.levels[1].dir, root.join("Music/punk/hardcore"));
+    assert_eq!(app.folders.levels[1].dir, root.join("Music/punk/hardcore"));
     app.check_folders();
     std::thread::sleep(std::time::Duration::from_millis(20));
     fs::rename(root.join("Music/punk/hardcore"), root.join("Music/punk/hardcore punk")).unwrap();
     app.check_folders();
-    let left = &app.levels[0];
+    let left = &app.folders.levels[0];
     assert_eq!(left.entries[left.selected.unwrap()].name, "hardcore punk");
-    assert_eq!(app.levels[1].dir, root.join("Music/punk/hardcore punk"));
-    assert!(app.levels[1].entries.iter().any(|e| e.name == "Minor Threat"));
+    assert_eq!(app.folders.levels[1].dir, root.join("Music/punk/hardcore punk"));
+    assert!(app.folders.levels[1].entries.iter().any(|e| e.name == "Minor Threat"));
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -7508,23 +7639,23 @@ fn compact_mode_hides_the_menu_bar_and_pane_frames() {
     let row = |s: &str, y: usize| s.lines().nth(y).unwrap().to_string();
     let normal = render_at(&mut app, w, h);
     assert!(row(&normal, 0).contains("File"));
-    let panes_h = app.panes_rect.height;
+    let panes_h = app.drawn.panes.height;
 
     app.run(crate::app::Action::ToggleCompact);
     assert!(crate::settings::Settings::load().compact, "remembered");
     let screen = render_at(&mut app, w, h);
     println!("{screen}");
     assert!(!row(&screen, 0).contains("File"), "no menu bar row");
-    assert!(!app.hits.iter().any(|h| matches!(h.target, Target::Menu(_))));
-    let p = app.panes_rect;
-    assert!(app.panes_rect.height + app.analyzer_rect.height > panes_h, "the menu row went to the panes/visualizer");
+    assert!(!app.drawn.hits.iter().any(|h| matches!(h.target, Target::Menu(_))));
+    let p = app.drawn.panes;
+    assert!(app.drawn.panes.height + app.drawn.analyzer.height > panes_h, "the menu row went to the panes/visualizer");
     for y in p.y..p.y + p.height {
         let line: String = row(&screen, y as usize).chars().skip(p.x as usize).take(p.width as usize).collect();
         assert!(!line.contains(['╭', '╮', '╰', '╯', '│']), "row {y}: {line}");
     }
     let start: String = root.join("Music").to_string_lossy().chars().take(12).collect();
     assert!(row(&screen, p.y as usize).contains(&start), "{start}");
-    let a = app.analyzer_rect;
+    let a = app.drawn.analyzer;
     assert_eq!(p.y, a.y + a.height + 1);
     assert!(row(&screen, (a.y + a.height) as usize).trim().is_empty());
     assert_eq!(rect_of(&app, |t| *t == Target::Divider(crate::app::Divider::Visual)).y, a.y + a.height);
@@ -7554,7 +7685,7 @@ fn compact_mode_hides_the_menu_bar_and_pane_frames() {
     let screen = render_at(&mut app, w, h);
     println!("{screen}");
     assert_eq!(buf[(d.x, y)].symbol(), "│", "hover line");
-    let left_w = |app: &App| app.hits.iter().find(|h| matches!(h.target, Target::Column(_))).unwrap().rect.width;
+    let left_w = |app: &App| app.drawn.hits.iter().find(|h| matches!(h.target, Target::Column(_))).unwrap().rect.width;
     app.on_mouse(ev(MouseEventKind::Down(MouseButton::Left), d.x, y));
     app.on_mouse(ev(MouseEventKind::Drag(MouseButton::Left), d.x - 10, y));
     let buf = draw_at(&mut app, w, h);
@@ -7591,7 +7722,7 @@ fn feed_stereo(tap: &crate::spectrum::Tap, ms: u64) {
 
 fn scope_slot(app: &mut App) -> Vec<(String, ratatui::style::Color, ratatui::style::Color)> {
     let buf = draw_at(app, 90, 30);
-    let slot = app.analyzer_rect;
+    let slot = app.drawn.analyzer;
     let mut v = Vec::new();
     for y in slot.y..slot.y + slot.height {
         for x in slot.x..slot.x + slot.width {
@@ -7621,7 +7752,7 @@ fn scopes_follow_the_theme_and_show_the_music() {
             let Some(t) = theme::THEMES.iter().position(|x| x.name == theme) else { continue };
             app.theme = t;
             let colors = theme::THEMES[t].scope_colors();
-            feed_stereo(&app.tap, 60);
+            feed_stereo(&app.viz.tap, 60);
             let cells = scope_slot(&mut app);
             assert!(cells.iter().all(|c| c.2 == colors.ground), "{name} on {theme}: background isn't the theme's");
             let traced = |fg| cells.iter().filter(|c| c.1 == fg && c.0.chars().any(|ch| ('\u{2801}'..='\u{28FF}').contains(&ch))).count();
@@ -7649,7 +7780,7 @@ fn scopes_go_flat_when_the_music_stops() {
     use crate::scopes::{Mode, Scopes};
     use std::time::{Duration, Instant};
     let tap = crate::spectrum::Tap::new();
-    let mut s = Scopes::new();
+    let mut s = Scopes::default();
     s.use_theme(0, || theme::THEMES[0].scope_colors());
     let now = Instant::now();
     for mode in [Mode::Oscilloscope, Mode::Vectorscope, Mode::Spectroscope] {
@@ -7678,9 +7809,9 @@ fn the_scopes_work_the_scope_tui_way() {
     let _g = serial();
     let root = library();
     let mut app = App::new(Some(root.join("Music")));
-    let zoom = |app: &mut App| (app.visuals.scopes().zoom() * 100.0).round() as i32;
+    let zoom = |app: &mut App| (app.viz.visuals.scopes().zoom() * 100.0).round() as i32;
     app.run(Action::ToggleVisual(Visual::Vectorscope));
-    feed_stereo(&app.tap, 60);
+    feed_stereo(&app.viz.tap, 60);
     let screen = render_at(&mut app, 90, 30);
     for gone in ["scope-tui", "corr ", "left -", "right", "1.00x", "kHz", "fps", "spf", "---", "|>", "||"] {
         assert!(!screen.contains(gone), "{gone}: {screen}");
@@ -7688,7 +7819,7 @@ fn the_scopes_work_the_scope_tui_way() {
 
     let r = rect_of(&app, |t| *t == Target::Scope);
     click_at(&mut app, r.x + 10, r.y + 3, MouseButton::Left);
-    assert!(app.scope_keys);
+    assert!(app.viz.takes_keys);
     render_at(&mut app, 90, 30);
     assert_eq!(zoom(&mut app), 100);
     key(&mut app, KeyCode::Up);
@@ -7705,13 +7836,13 @@ fn the_scopes_work_the_scope_tui_way() {
     key(&mut app, KeyCode::Esc);
     assert!(app.overlay.is_none());
     key(&mut app, KeyCode::Char('q'));
-    assert!(!app.scope_keys);
+    assert!(!app.viz.takes_keys);
 
     click_at(&mut app, r.x + 10, r.y + 3, MouseButton::Left);
-    assert!(app.scope_keys);
+    assert!(app.viz.takes_keys);
     let col = rect_of(&app, |t| matches!(t, Target::Column(_)));
     click_at(&mut app, col.x + 2, col.y + 1, MouseButton::Left);
-    assert!(!app.scope_keys);
+    assert!(!app.viz.takes_keys);
 
     for _ in 0..30 {
         if app.key_focus == Some(Target::Scope) {
@@ -7722,11 +7853,11 @@ fn the_scopes_work_the_scope_tui_way() {
     }
     assert_eq!(app.key_focus, Some(Target::Scope));
     key(&mut app, KeyCode::Enter);
-    assert!(app.scope_keys);
+    assert!(app.viz.takes_keys);
     key(&mut app, KeyCode::Char('q'));
 
     app.on_mouse(MouseEvent { kind: MouseEventKind::ScrollUp, column: r.x + 10, row: r.y + 3, modifiers: KeyModifiers::NONE });
-    assert!(!app.scope_keys);
+    assert!(!app.viz.takes_keys);
     render_at(&mut app, 90, 30);
     assert_eq!(zoom(&mut app), 105);
     let _ = fs::remove_dir_all(&root);
@@ -7744,69 +7875,69 @@ fn the_oscilloscope_gives_its_header_and_label_rows_to_the_folders() {
         app.settings.compact = compact;
         app.settings.visual_rows = 0;
         (app.settings.visual, app.settings.analyzer) = (Visual::Spectrum, true);
-        feed_stereo(&app.tap, 60);
+        feed_stereo(&app.viz.tap, 60);
         render_at(&mut app, w, h);
-        let (slot, panes) = (app.analyzer_rect, app.panes_rect);
+        let (slot, panes) = (app.drawn.analyzer, app.drawn.panes);
         app.run(Action::ToggleVisual(Visual::Oscilloscope));
-        feed_stereo(&app.tap, 60);
+        feed_stereo(&app.viz.tap, 60);
         let screen = render_at(&mut app, w, h);
         let what = format!("flipped {flipped}, minimalist {compact}:\n{screen}");
         for gone in ["scope-tui", "amplitude", "time -", "dBFS", "1.00x"] {
             assert!(!screen.contains(gone), "{gone}: {what}");
         }
-        assert_eq!(app.analyzer_rect.height, slot.height - 3, "{what}");
-        assert_eq!(app.panes_rect.height, panes.height + 3, "{what}");
+        assert_eq!(app.drawn.analyzer.height, slot.height - 3, "{what}");
+        assert_eq!(app.drawn.panes.height, panes.height + 3, "{what}");
         if flipped {
-            assert_eq!((app.panes_rect.y, app.analyzer_rect.y), (panes.y, slot.y + 3), "{what}");
+            assert_eq!((app.drawn.panes.y, app.drawn.analyzer.y), (panes.y, slot.y + 3), "{what}");
         } else {
-            assert_eq!((app.panes_rect.y, app.analyzer_rect.y), (panes.y - 3, slot.y), "{what}");
+            assert_eq!((app.drawn.panes.y, app.drawn.analyzer.y), (panes.y - 3, slot.y), "{what}");
         }
-        assert_eq!(rect_of(&app, |t| *t == Target::Scope), app.analyzer_rect);
-        for row in screen.lines().skip(app.analyzer_rect.y as usize).take(app.analyzer_rect.height as usize) {
+        assert_eq!(rect_of(&app, |t| *t == Target::Scope), app.drawn.analyzer);
+        for row in screen.lines().skip(app.drawn.analyzer.y as usize).take(app.drawn.analyzer.height as usize) {
             assert!(row.chars().all(|c| c == ' ' || ('\u{2800}'..='\u{28FF}').contains(&c)), "{row:?}\n{what}");
         }
-        let r = app.analyzer_rect;
+        let r = app.drawn.analyzer;
         click_at(&mut app, r.x + 10, r.y + 2, MouseButton::Left);
-        assert!(app.scope_keys);
+        assert!(app.viz.takes_keys);
         let screen = render_at(&mut app, w, h);
         assert!(!screen.contains("scope-tui") && !screen.contains("amplitude"), "{screen}");
         key(&mut app, KeyCode::Char('q'));
-        assert!(!app.scope_keys);
+        assert!(!app.viz.takes_keys);
     }
 
     app.run(Action::SetFlipped(false));
     app.settings.compact = false;
     app.settings.visual_rows = 0;
     render_at(&mut app, w, h);
-    let auto = app.analyzer_rect.height;
+    let auto = app.drawn.analyzer.height;
     let v = rect_of(&app, |t| *t == Target::Divider(crate::app::Divider::Visual));
-    assert_eq!(v.y, app.analyzer_rect.y + auto);
+    assert_eq!(v.y, app.drawn.analyzer.y + auto);
     app.on_mouse(ev(MouseEventKind::Down(MouseButton::Left), 20, v.y));
     app.on_mouse(ev(MouseEventKind::Drag(MouseButton::Left), 20, v.y + 2));
     app.on_mouse(ev(MouseEventKind::Up(MouseButton::Left), 20, v.y + 2));
     render_at(&mut app, w, h);
-    assert_eq!(app.analyzer_rect.height, auto + 2);
+    assert_eq!(app.drawn.analyzer.height, auto + 2);
     assert_eq!(rect_of(&app, |t| *t == Target::Divider(crate::app::Divider::Visual)).y, v.y + 2);
     app.on_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
     app.on_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
     app.on_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
     render_at(&mut app, w, h);
-    assert_eq!(app.analyzer_rect.height, auto - 1);
+    assert_eq!(app.drawn.analyzer.height, auto - 1);
     for _ in 0..40 {
         app.on_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
     }
     render_at(&mut app, w, h);
-    assert_eq!(app.analyzer_rect.height, 4);
+    assert_eq!(app.drawn.analyzer.height, 4);
     app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT));
     render_at(&mut app, w, h);
-    assert_eq!(app.analyzer_rect.height, 5);
-    let panes = app.panes_rect.height;
+    assert_eq!(app.drawn.analyzer.height, 5);
+    let panes = app.drawn.panes.height;
     app.run(Action::ToggleVisual(Visual::Spectrum));
     render_at(&mut app, w, h);
-    assert_eq!((app.analyzer_rect.height, app.panes_rect.height), (8, panes - 3));
+    assert_eq!((app.drawn.analyzer.height, app.drawn.panes.height), (8, panes - 3));
     app.run(Action::ToggleVisual(Visual::Vectorscope));
     render_at(&mut app, w, h);
-    assert_eq!((app.analyzer_rect.height, app.panes_rect.height), (9, panes - 4));
+    assert_eq!((app.drawn.analyzer.height, app.drawn.panes.height), (9, panes - 4));
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -7821,25 +7952,25 @@ fn the_spectroscope_gives_its_header_row_to_the_folders() {
         app.settings.compact = compact;
         app.settings.visual_rows = 0;
         (app.settings.visual, app.settings.analyzer) = (Visual::Spectrum, true);
-        feed_stereo(&app.tap, 60);
+        feed_stereo(&app.viz.tap, 60);
         render_at(&mut app, w, h);
-        let (slot, panes) = (app.analyzer_rect, app.panes_rect);
+        let (slot, panes) = (app.drawn.analyzer, app.drawn.panes);
         app.run(Action::ToggleVisual(Visual::Spectroscope));
-        feed_stereo(&app.tap, 60);
+        feed_stereo(&app.viz.tap, 60);
         let screen = render_at(&mut app, w, h);
         let what = format!("flipped {flipped}, minimalist {compact}:\n{screen}");
         for gone in ["scope-tui", "level", "frequency", "amplitude", "G#", "Hz", "1.00x"] {
             assert!(!screen.contains(gone), "{gone}: {what}");
         }
-        assert_eq!(app.analyzer_rect.height, slot.height - 1, "{what}");
-        assert_eq!(app.panes_rect.height, panes.height + 1, "{what}");
+        assert_eq!(app.drawn.analyzer.height, slot.height - 1, "{what}");
+        assert_eq!(app.drawn.panes.height, panes.height + 1, "{what}");
         if flipped {
-            assert_eq!((app.panes_rect.y, app.analyzer_rect.y), (panes.y, slot.y + 1), "{what}");
+            assert_eq!((app.drawn.panes.y, app.drawn.analyzer.y), (panes.y, slot.y + 1), "{what}");
         } else {
-            assert_eq!((app.panes_rect.y, app.analyzer_rect.y), (panes.y - 1, slot.y), "{what}");
+            assert_eq!((app.drawn.panes.y, app.drawn.analyzer.y), (panes.y - 1, slot.y), "{what}");
         }
-        assert_eq!(rect_of(&app, |t| *t == Target::Scope), app.analyzer_rect);
-        for row in screen.lines().skip(app.analyzer_rect.y as usize).take(app.analyzer_rect.height as usize) {
+        assert_eq!(rect_of(&app, |t| *t == Target::Scope), app.drawn.analyzer);
+        for row in screen.lines().skip(app.drawn.analyzer.y as usize).take(app.drawn.analyzer.height as usize) {
             assert!(row.chars().all(|c| c == ' ' || ('\u{2800}'..='\u{28FF}').contains(&c)), "{row:?}\n{what}");
         }
     }
@@ -7857,25 +7988,25 @@ fn the_vectorscope_is_bigger_and_draws_nothing_but_the_trace() {
         app.settings.compact = compact;
         app.settings.visual_rows = 0;
         (app.settings.visual, app.settings.analyzer) = (Visual::Spectrum, true);
-        feed_stereo(&app.tap, 60);
+        feed_stereo(&app.viz.tap, 60);
         render_at(&mut app, w, h);
-        let (slot, panes) = (app.analyzer_rect, app.panes_rect);
+        let (slot, panes) = (app.drawn.analyzer, app.drawn.panes);
         app.run(Action::ToggleVisual(Visual::Vectorscope));
-        feed_stereo(&app.tap, 60);
+        feed_stereo(&app.viz.tap, 60);
         let screen = render_at(&mut app, w, h);
         let what = format!("flipped {flipped}, minimalist {compact}:\n{screen}");
         for gone in ["scope-tui", "left", "right", "corr", "kHz", "1.00x"] {
             assert!(!screen.contains(gone), "{gone}: {what}");
         }
-        assert_eq!(app.analyzer_rect.height, slot.height + 1, "{what}");
-        assert_eq!(app.panes_rect.height, panes.height - 1, "{what}");
+        assert_eq!(app.drawn.analyzer.height, slot.height + 1, "{what}");
+        assert_eq!(app.drawn.panes.height, panes.height - 1, "{what}");
         if flipped {
-            assert_eq!((app.panes_rect.y, app.analyzer_rect.y), (panes.y, slot.y - 1), "{what}");
+            assert_eq!((app.drawn.panes.y, app.drawn.analyzer.y), (panes.y, slot.y - 1), "{what}");
         } else {
-            assert_eq!((app.panes_rect.y, app.analyzer_rect.y), (panes.y + 1, slot.y), "{what}");
+            assert_eq!((app.drawn.panes.y, app.drawn.analyzer.y), (panes.y + 1, slot.y), "{what}");
         }
-        assert_eq!(rect_of(&app, |t| *t == Target::Scope), app.analyzer_rect);
-        for row in screen.lines().skip(app.analyzer_rect.y as usize).take(app.analyzer_rect.height as usize) {
+        assert_eq!(rect_of(&app, |t| *t == Target::Scope), app.drawn.analyzer);
+        for row in screen.lines().skip(app.drawn.analyzer.y as usize).take(app.drawn.analyzer.height as usize) {
             assert!(row.chars().all(|c| c == ' ' || ('\u{2800}'..='\u{28FF}').contains(&c)), "{row:?}\n{what}");
         }
     }
@@ -7883,13 +8014,13 @@ fn the_vectorscope_is_bigger_and_draws_nothing_but_the_trace() {
     app.settings.compact = false;
     app.settings.visual_rows = 0;
     render_at(&mut app, w, 18);
-    assert!(app.panes_rect.height >= 5, "{}", app.panes_rect.height);
+    assert!(app.drawn.panes.height >= 5, "{}", app.drawn.panes.height);
     let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
 fn unfocused_pane_frames_stay_visible_in_every_theme() {
-    use crate::theme::{contrast_of, THEMES};
+    use crate::theme::{THEMES, contrast_of};
     for t in THEMES {
         let p = t.palette();
         let (frame, dim) = (contrast_of(p.frame, p.bg), contrast_of(p.dim, p.bg));
@@ -7901,7 +8032,7 @@ fn unfocused_pane_frames_stay_visible_in_every_theme() {
 
 #[test]
 fn the_cursor_color_reads_and_stands_apart_from_the_playing_song_in_every_theme() {
-    use crate::theme::{contrast_of, THEMES};
+    use crate::theme::{THEMES, contrast_of};
     for t in THEMES {
         let p = t.palette();
         assert!(contrast_of(p.cursor, p.bg) >= 2.9, "{}: the highlighted song can't be read", t.name);
@@ -7917,7 +8048,7 @@ fn q_quits_shift_q_queues_and_shift_n_plays_next() {
     let mut app = App::new(Some(root.join("Music")));
     app.navigate_to(&album);
     render(&mut app);
-    let col = app.focus;
+    let col = app.folders.focus;
     let ten = row_named(&app, col, "10 - Seeing Red.wav");
     let two = row_named(&app, col, "02 - I Don't Wanna Hear It.wav");
     app.select(col, ten);
@@ -8081,13 +8212,13 @@ fn hovering_the_top_row_brings_out_the_menu_bar_in_minimalist_view() {
     app.on_mouse(ev(MouseEventKind::Moved, 45, 5));
     let screen = render_at(&mut app, w, h);
     assert!(!row0(&screen).contains("File"), "toolbar back");
-    assert!(app.hits.iter().any(|h| h.target == Target::Back));
+    assert!(app.drawn.hits.iter().any(|h| h.target == Target::Back));
 
     app.run(crate::app::Action::ToggleCompact);
     app.run(crate::app::Action::SetFlipped(false));
     app.on_mouse(ev(MouseEventKind::Moved, 45, 10));
     assert!(row0(&render_at(&mut app, w, h)).contains("File"));
-    assert!(!app.menu_peek);
+    assert!(!app.bars.menu_peek);
     let file = rect_of(&app, |t| *t == Target::Menu(0));
     app.on_mouse(ev(MouseEventKind::Down(MouseButton::Left), file.x + 1, 0));
     assert!(app.menu.is_some());
@@ -8103,14 +8234,25 @@ fn frame_cost() {
     let root = library();
     let only = std::env::var("FRAME_COST_ONLY").ok();
     for (w, h) in [(90, 30), (200, 60)] {
-        for visual in [Visual::Spectrum, Visual::Trace, Visual::Bokeh, Visual::Lines, Visual::Synthwave, Visual::SynthMoonWave, Visual::Galaxy, Visual::ClubLights, Visual::Oscilloscope, Visual::Spectroscope] {
+        for visual in [
+            Visual::Spectrum,
+            Visual::Trace,
+            Visual::Bokeh,
+            Visual::Lines,
+            Visual::Synthwave,
+            Visual::SynthMoonWave,
+            Visual::Galaxy,
+            Visual::ClubLights,
+            Visual::Oscilloscope,
+            Visual::Spectroscope,
+        ] {
             if only.as_ref().is_some_and(|o| o != visual.name()) {
                 continue;
             }
             let mut app = App::new(Some(root.join("Music")));
             app.settings.visual = visual;
             let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
-            let tap = app.tap.clone();
+            let tap = app.viz.tap.clone();
             let mut t = 0.0f32;
             let frames = 120;
             let mut total = std::time::Duration::ZERO;
@@ -8143,15 +8285,15 @@ fn minimalist_view_hides_the_toolbar_once_you_settle_into_a_song() {
     let ev = |kind, x: u16, y: u16| MouseEvent { kind, column: x, row: y, modifiers: KeyModifiers::NONE };
     let shown = |app: &mut App| {
         let screen = render_at(app, w, h);
-        let hit = app.hits.iter().any(|h| h.target == Target::Back);
+        let hit = app.drawn.hits.iter().any(|h| h.target == Target::Back);
         assert_eq!(screen.contains("Pin Folder"), hit, "{screen}");
         hit
     };
     let settle = |app: &mut App| {
         app.navigate_to(&album);
         render_at(app, w, h);
-        let row = app.levels[app.focus].entries.iter().position(|e| e.path == song).unwrap();
-        let col = app.focus;
+        let row = app.folders.levels[app.folders.focus].entries.iter().position(|e| e.path == song).unwrap();
+        let col = app.folders.focus;
         click(app, |t| *t == Target::Row { col, row });
         click(app, |t| *t == Target::Row { col, row });
         app.status.plays = app.engine.plays_sent();
@@ -8173,19 +8315,19 @@ fn minimalist_view_hides_the_toolbar_once_you_settle_into_a_song() {
         assert!(shown(&mut app), "flipped {flipped}: still there before 5 s");
         app.status.position = 13.5;
         app.check_solo();
-        assert!(app.solo);
+        assert!(app.solo.on);
         assert!(!shown(&mut app), "flipped {flipped}: gone with the other folders");
         for code in [KeyCode::Down, KeyCode::Up, KeyCode::Char(' '), KeyCode::Esc] {
             key(&mut app, code);
             app.status.state = crate::audio::State::Playing;
             assert!(!shown(&mut app), "flipped {flipped}: {code:?}");
         }
-        let y = app.toolbar_row;
+        let y = app.drawn.toolbar_row;
         app.on_mouse(ev(MouseEventKind::Moved, 60, y));
         assert!(shown(&mut app), "flipped {flipped}: pointer on the row");
         let screen = render_at(&mut app, w, h);
         assert!(!screen.lines().next().unwrap().contains("File"), "the toolbar comes first, not the menu bar\n{screen}");
-        assert!(app.solo, "looking at the toolbar isn't navigating");
+        assert!(app.solo.on, "looking at the toolbar isn't navigating");
         app.on_mouse(ev(MouseEventKind::Moved, 60, 12));
         assert!(!shown(&mut app), "flipped {flipped}: pointer off the row");
         app.on_mouse(ev(MouseEventKind::Moved, 45, 0));
@@ -8199,26 +8341,26 @@ fn minimalist_view_hides_the_toolbar_once_you_settle_into_a_song() {
         assert!(!shown(&mut app), "flipped {flipped}: pointer off the top row");
         assert!(!render_at(&mut app, w, h).lines().next().unwrap().contains("File"));
         key(&mut app, KeyCode::Left);
-        assert!(!app.solo);
+        assert!(!app.solo.on);
         assert!(shown(&mut app), "flipped {flipped}: back after navigating");
 
-        app.solo = true;
+        app.solo.on = true;
         assert!(!shown(&mut app));
         app.on_mouse(ev(MouseEventKind::Moved, 1, y));
         assert!(shown(&mut app));
         app.on_mouse(ev(MouseEventKind::Down(MouseButton::Left), 1, y));
         app.on_mouse(ev(MouseEventKind::Up(MouseButton::Left), 1, y));
         app.on_mouse(ev(MouseEventKind::Moved, 60, 12));
-        assert!(!app.solo);
+        assert!(!app.solo.on);
         assert!(shown(&mut app), "flipped {flipped}: back after the back button");
     }
 
-    let mut app = App::new(Some(music.clone()));
+    let mut app = App::new(Some(music));
     app.settings.compact = false;
     settle(&mut app);
     app.status.position = 13.5;
     app.check_solo();
-    assert!(app.solo);
+    assert!(app.solo.on);
     assert!(shown(&mut app));
 }
 

@@ -1,16 +1,16 @@
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use crossterm::event::{Event, KeyCode};
-use ratatui::{
-	style::Style,
-	widgets::{Axis, GraphType},
-};
+use ratatui::widgets::GraphType;
 
 use crate::scope_tui::SampleTape;
 
 use super::{update_value_i, DataSet, Dimension, DisplayMode, GraphConfig};
 
-use realfft::{num_complex::Complex, RealFftPlanner};
+use realfft::{num_complex::Complex, RealFftPlanner, RealToComplex};
+
+const MOST_AVERAGE: u32 = 100;
 
 pub struct Spectroscope {
 	pub sampling_rate: u32,
@@ -20,11 +20,13 @@ pub struct Spectroscope {
 	pub window: bool,
 	pub log_y: bool,
 	pub phase_diff: bool,
-	planner: RealFftPlanner<f64>,
+	plan: Option<Arc<dyn RealToComplex<f64>>>,
 	hann: Vec<f64>,
 	fft_in: Vec<f64>,
 	fft_buf: Vec<Complex<f64>>,
 	scratch: Vec<Complex<f64>>,
+	log_freq: Vec<f64>,
+	log_freq_for: (u32, u32),
 }
 
 fn magnitude(c: Complex<f64>) -> f64 {
@@ -42,8 +44,8 @@ pub fn hann_window(samples: &[f64]) -> Vec<f64> {
 	let samples_len = samples.len() as f64;
 	for (i, sample) in samples.iter().enumerate() {
 		let two_pi_i = 2.0 * std::f64::consts::PI * i as f64;
-		let idontknowthename = (two_pi_i / samples_len).cos();
-		let multiplier = 0.5 * (1.0 - idontknowthename);
+		let phase = (two_pi_i / samples_len).cos();
+		let multiplier = 0.5 * (1.0 - phase);
 		windowed_samples.push(sample * multiplier);
 	}
 	windowed_samples
@@ -59,12 +61,20 @@ impl Spectroscope {
 			window: true,
 			log_y: true,
 			phase_diff: false,
-			planner: RealFftPlanner::new(),
+			plan: None,
 			hann: Vec::new(),
 			fft_in: Vec::new(),
 			fft_buf: Vec::new(),
 			scratch: Vec::new(),
+			log_freq: Vec::new(),
+			log_freq_for: (0, 0),
 		}
+	}
+
+	fn plan_for(&mut self, len: usize) -> Arc<dyn RealToComplex<f64>> {
+		let plan = self.plan.take().filter(|p| p.len() == len).unwrap_or_else(|| RealFftPlanner::new().plan_fft_forward(len));
+		self.plan = Some(plan.clone());
+		plan
 	}
 }
 
@@ -77,15 +87,14 @@ impl DisplayMode for Spectroscope {
 		}
 	}
 
-	fn axis(&'_ self, cfg: &GraphConfig, dimension: Dimension) -> Axis<'_> {
-		let bounds = match dimension {
+	fn bounds(&self, cfg: &GraphConfig, dimension: Dimension) -> [f64; 2] {
+		match dimension {
 			Dimension::X => [
 				20.0f64.ln(),
 				((cfg.samples as f64 / (cfg.initial_samples * cfg.chunks) as f64) * 20000.0).ln(),
 			],
 			Dimension::Y => [0.0, cfg.scale * 7.5],
-		};
-		Axis::default().style(Style::default().fg(cfg.axis_color)).bounds(bounds)
+		}
 	}
 
 	fn process(&mut self, cfg: &GraphConfig, data: &SampleTape) -> Vec<DataSet> {
@@ -107,8 +116,13 @@ impl DisplayMode for Spectroscope {
 		let mut out = Vec::new();
 		let sample_len = self.buffer_size * self.average;
 		let resolution = self.sampling_rate as f64 / sample_len as f64;
-		let fft = self.planner.plan_fft_forward(sample_len as usize);
+		let fft = self.plan_for(sample_len as usize);
 		let bins = sample_len as usize / 2 + 1;
+		if self.log_freq_for != (self.sampling_rate, sample_len) {
+			self.log_freq_for = (self.sampling_rate, sample_len);
+			self.log_freq.clear();
+			self.log_freq.extend((0..bins).map(|i| (i as f64 * resolution).ln()));
+		}
 
 		let mut all_phases = Vec::new();
 
@@ -141,14 +155,13 @@ impl DisplayMode for Spectroscope {
 				name,
 				tmp
 					.iter()
-					.take(bins)
-					.enumerate()
-					.map(|(i, x)| {
+					.zip(&self.log_freq)
+					.map(|(x, &freq)| {
 						if phase_diff {
 							phases.push(phase(*x));
 						}
 						(
-							(i as f64 * resolution).ln(),
+							freq,
 							if log_y {
 								magnitude(*x).ln()
 							} else {
@@ -173,7 +186,7 @@ impl DisplayMode for Spectroscope {
 			for i in 0..all_phases.first().map(|x| x.len()).unwrap_or_default() {
 				for p in all_phases.chunks(2) {
 					phase_diff.push((
-						(i as f64 * resolution).ln(),
+						self.log_freq[i],
 						(p[0].get(i).copied().unwrap_or_default() - p[1].get(i).copied().unwrap_or_default()).abs()
 					));
 				}
@@ -194,8 +207,8 @@ impl DisplayMode for Spectroscope {
 	fn handle(&mut self, event: Event) {
 		if let Event::Key(key) = event {
 			match key.code {
-				KeyCode::PageUp => update_value_i(&mut self.average, true, 1, 1., 1..65535),
-				KeyCode::PageDown => update_value_i(&mut self.average, false, 1, 1., 1..65535),
+				KeyCode::PageUp => update_value_i(&mut self.average, true, 1, 1., 1..MOST_AVERAGE),
+				KeyCode::PageDown => update_value_i(&mut self.average, false, 1, 1., 1..MOST_AVERAGE),
 				KeyCode::Char('w') => self.window = !self.window,
 				KeyCode::Char('l') => self.log_y = !self.log_y,
 				KeyCode::Char('p') => self.phase_diff = !self.phase_diff,
@@ -206,5 +219,35 @@ impl DisplayMode for Spectroscope {
 
 	fn references(&self, _cfg: &GraphConfig) -> Vec<DataSet> {
 		vec![]
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crossterm::event::{KeyEvent, KeyModifiers};
+
+	fn hold(s: &mut Spectroscope, code: KeyCode, times: usize) {
+		for _ in 0..times {
+			s.handle(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+		}
+	}
+
+	#[test]
+	fn holding_page_up_stops_at_the_most_average() {
+		let mut s = Spectroscope::new(48_000, 2048);
+		hold(&mut s, KeyCode::PageUp, 5_000);
+		assert_eq!(s.average, MOST_AVERAGE);
+		hold(&mut s, KeyCode::PageDown, 5_000);
+		assert_eq!(s.average, 1);
+	}
+
+	#[test]
+	fn only_the_plan_in_use_is_kept() {
+		let mut s = Spectroscope::new(48_000, 2048);
+		let first = s.plan_for(2048);
+		assert!(Arc::ptr_eq(&first, &s.plan_for(2048)));
+		let second = s.plan_for(4096);
+		assert_eq!((second.len(), Arc::strong_count(&first)), (4096, 1));
 	}
 }

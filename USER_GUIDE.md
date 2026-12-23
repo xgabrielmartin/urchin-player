@@ -398,7 +398,8 @@ Settings › Crossfade: Off (the default: songs join with no gap), or 2, 4, 6, 8
 10 or 12 seconds. When a song ends by itself, its last seconds fade out as the
 next one fades in (equal power, so the level holds steady). Skipping, picking a
 song or seeking cuts straight over. Each song keeps its own EQ; the new one's
-takes over halfway through the fade.
+takes over halfway through the fade. A song shorter than the crossfade still
+gets at least half its time before the next one comes in.
 
 ## ReplayGain
 
@@ -518,8 +519,10 @@ Urchin plays through your system's sound output and follows it:
 
 On macOS and Linux, the play/pause, next and previous keys on your keyboard,
 headphones and Bluetooth speakers control Urchin, and the song shows in Now
-Playing (Control Center on macOS, MPRIS on Linux). Volume buttons on a speaker
-change the system volume, not Urchin's. There are no media keys on Windows yet.
+Playing (Control Center on macOS, MPRIS on Linux). On Linux, your desktop's
+media controls and `playerctl` can also seek, set Urchin's volume and repeat,
+and quit it. Volume buttons on a speaker change the system volume, not
+Urchin's. There are no media keys on Windows yet.
 
 ## Where Urchin keeps things
 

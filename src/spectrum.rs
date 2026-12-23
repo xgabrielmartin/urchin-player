@@ -1,9 +1,12 @@
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::f32::consts::TAU;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::time::Instant;
 
 use realfft::num_complex::Complex;
 use realfft::{RealFftPlanner, RealToComplex};
+
+use crate::picture::Feed;
 
 const RING: usize = 1 << 14;
 pub const FFT_SIZE: usize = 4096;
@@ -16,7 +19,8 @@ const ATTACK: f32 = 0.035;
 const FALL: f32 = 1.4;
 const LIGHT_AT: f32 = 0.7;
 const OUT_AT: f32 = 0.15;
-const STALE: Duration = Duration::from_millis(200);
+const SILENCE_PEAK: f32 = 1.0e-4;
+const SILENCE_TAIL: usize = 1024;
 
 pub struct Tap {
     buf: Box<[AtomicU32]>,
@@ -103,58 +107,70 @@ impl Drop for TapWriter<'_> {
     }
 }
 
-pub struct Analyzer {
+pub struct Ear {
     fft: Arc<dyn RealToComplex<f32>>,
     window: Vec<f32>,
-    input: Vec<f32>,
+    samples: Vec<f32>,
     spectrum: Vec<Complex<f32>>,
     scratch: Vec<Complex<f32>>,
     power: Vec<f32>,
+}
+
+impl Default for Ear {
+    fn default() -> Self {
+        let fft = RealFftPlanner::<f32>::new().plan_fft_forward(FFT_SIZE);
+        Ear {
+            window: (0..FFT_SIZE).map(|i| 0.5 - 0.5 * (TAU * i as f32 / FFT_SIZE as f32).cos()).collect(),
+            samples: fft.make_input_vec(),
+            spectrum: fft.make_output_vec(),
+            scratch: fft.make_scratch_vec(),
+            power: vec![0.0; FFT_SIZE / 2 + 1],
+            fft,
+        }
+    }
+}
+
+impl Ear {
+    pub fn hears(&mut self, tap: &Tap) -> bool {
+        tap.latest(&mut self.samples);
+        !self.samples[FFT_SIZE - SILENCE_TAIL..].iter().all(|x| x.abs() < SILENCE_PEAK)
+    }
+
+    pub fn samples(&self) -> &[f32] {
+        &self.samples
+    }
+
+    pub fn power(&mut self) -> &[f32] {
+        for (x, w) in self.samples.iter_mut().zip(&self.window) {
+            *x *= w;
+        }
+        self.fft.process_with_scratch(&mut self.samples, &mut self.spectrum, &mut self.scratch).expect("buffers made for this transform");
+        for (p, c) in self.power.iter_mut().zip(&self.spectrum) {
+            *p = c.norm_sqr();
+        }
+        &self.power
+    }
+}
+
+#[derive(Default)]
+pub struct Analyzer {
+    ear: Ear,
     targets: Vec<f32>,
     levels: Vec<f32>,
     lit: Vec<u16>,
     segments: u16,
     last: Option<Instant>,
-    last_written: usize,
-    quiet_since: Option<Instant>,
-}
-
-impl Default for Analyzer {
-    fn default() -> Self {
-        Analyzer::new()
-    }
+    feed: Feed,
 }
 
 impl Analyzer {
-    pub fn new() -> Analyzer {
-        let fft = RealFftPlanner::<f32>::new().plan_fft_forward(FFT_SIZE);
-        let window = (0..FFT_SIZE)
-            .map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / FFT_SIZE as f32).cos())
-            .collect();
-        Analyzer {
-            input: fft.make_input_vec(),
-            spectrum: fft.make_output_vec(),
-            scratch: fft.make_scratch_vec(),
-            power: vec![0.0; FFT_SIZE / 2 + 1],
-            fft,
-            window,
-            targets: Vec::new(),
-            levels: Vec::new(),
-            lit: Vec::new(),
-            segments: 0,
-            last: None,
-            last_written: 0,
-            quiet_since: None,
-        }
-    }
-
     pub fn is_active(&self) -> bool {
         self.levels.iter().any(|&l| l > 0.0) || self.lit.iter().any(|&s| s > 0)
     }
 
     pub fn hold(&mut self, now: Instant) {
         self.last = Some(now);
-        self.quiet_since = None;
+        self.feed.hold();
     }
 
     pub fn update(&mut self, tap: &Tap, columns: usize, segments: u16, now: Instant) -> &[u16] {
@@ -165,16 +181,7 @@ impl Analyzer {
         let dt = self.last.map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32()).min(0.25);
         self.last = Some(now);
 
-        let written = tap.written();
-        if written != self.last_written {
-            self.last_written = written;
-            self.quiet_since = None;
-        } else if self.quiet_since.is_none() {
-            self.quiet_since = Some(now);
-        }
-        let stale = self.quiet_since.is_some_and(|t| now.saturating_duration_since(t) >= STALE);
-
-        if stale {
+        if self.feed.is_stale(tap.written(), now) {
             self.targets.iter_mut().for_each(|t| *t = 0.0);
         } else {
             self.measure(tap);
@@ -209,9 +216,7 @@ impl Analyzer {
     fn resize(&mut self, columns: usize, segments: u16) {
         if columns != self.levels.len() {
             let old = std::mem::take(&mut self.levels);
-            self.levels = (0..columns)
-                .map(|i| if old.is_empty() { 0.0 } else { old[i * old.len() / columns.max(1)] })
-                .collect();
+            self.levels = (0..columns).map(|i| if old.is_empty() { 0.0 } else { old[i * old.len() / columns.max(1)] }).collect();
             self.targets = vec![0.0; columns];
             self.lit = vec![0; columns];
         }
@@ -222,17 +227,8 @@ impl Analyzer {
     }
 
     fn measure(&mut self, tap: &Tap) {
-        tap.latest(&mut self.input);
-        for (x, w) in self.input.iter_mut().zip(&self.window) {
-            *x *= w;
-        }
-        if self.fft.process_with_scratch(&mut self.input, &mut self.spectrum, &mut self.scratch).is_err() {
-            return;
-        }
-        for (p, c) in self.power.iter_mut().zip(&self.spectrum) {
-            *p = c.norm_sqr();
-        }
-
+        self.ear.hears(tap);
+        let power = self.ear.power();
         let rate = tap.rate() as f32;
         let df = rate / FFT_SIZE as f32;
         let hi = top_frequency(rate as u32);
@@ -244,14 +240,14 @@ impl Analyzer {
             let lo = F_LO * ratio.powi(b as i32);
             let up = lo * ratio;
             let k0 = (lo / df).ceil() as usize;
-            let k1 = ((up / df).ceil() as usize).min(self.power.len());
+            let k1 = ((up / df).ceil() as usize).min(power.len());
             let energy = if k1 > k0 {
-                self.power[k0..k1].iter().sum::<f32>()
+                power[k0..k1].iter().sum::<f32>()
             } else {
                 let x = (lo * up).sqrt() / df;
-                let k = (x.floor() as usize).min(self.power.len() - 2);
+                let k = (x.floor() as usize).min(power.len() - 2);
                 let t = x - k as f32;
-                (self.power[k] * (1.0 - t) + self.power[k + 1] * t) * (up - lo) / df
+                (power[k] * (1.0 - t) + power[k + 1] * t) * (up - lo) / df
             };
             let center = (lo * up).sqrt();
             let db = 10.0 * (energy / reference).max(1e-12).log10() + width_db + tilt_db(center);

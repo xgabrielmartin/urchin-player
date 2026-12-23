@@ -35,11 +35,7 @@ pub fn key(song: &Path, tags: &Tags) -> Key {
         return Key::Folder(album_dir(song));
     }
     let artist = tags.album_artist.trim();
-    if artist.is_empty() {
-        Key::TaggedIn { album: fold(album), dir: album_dir(song) }
-    } else {
-        Key::Tagged { album: fold(album), artist: fold(artist) }
-    }
+    if artist.is_empty() { Key::TaggedIn { album: fold(album), dir: album_dir(song) } } else { Key::Tagged { album: fold(album), artist: fold(artist) } }
 }
 
 pub fn keys(songs: &[PathBuf], cache: Option<&Path>) -> Vec<Key> {

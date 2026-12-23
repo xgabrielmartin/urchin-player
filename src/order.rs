@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, HashMap};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -28,10 +27,7 @@ impl Order {
     }
 
     pub fn open(file: PathBuf) -> Order {
-        let folders = fs::read_to_string(&file)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        let folders = crate::settings::read_json(&file);
         Order { file: Some(file), folders, unsaved: None }
     }
 
@@ -93,6 +89,7 @@ impl Order {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn song(name: &str) -> Entry {
         Entry { name: name.to_string(), path: PathBuf::from("/m").join(name), kind: Kind::Track }

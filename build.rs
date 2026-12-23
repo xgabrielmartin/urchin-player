@@ -10,7 +10,9 @@ fn main() {
             continue;
         }
         if let Err(e) = pkg_config::Config::new().atleast_version(min).probe(lib) {
-            panic!("{lib} {min} or newer not found ({e}). macOS: brew install pkg-config libopenmpt game-music-emu; Debian/Pi: apt install pkg-config libopenmpt-dev libgme-dev; or build without the `tracker`/`chiptune` features");
+            panic!(
+                "{lib} {min} or newer not found ({e}). macOS: brew install pkg-config libopenmpt game-music-emu; Debian/Pi: apt install pkg-config libopenmpt-dev libgme-dev; or build without the `tracker`/`chiptune` features"
+            );
         }
     }
     let src = "themes/iterm2_color_schemes.txt";
@@ -23,16 +25,11 @@ fn main() {
     let (mut bg, mut fg, mut sel_bg, mut sel_fg) = (None, None, None, None);
 
     let flush = |name: &Option<String>, ansi: &[Option<u32>; 16], bg, fg, sel_bg: Option<u32>, sel_fg: Option<u32>, out: &mut String| {
-        if let (Some(n), Some(bg), Some(fg)) = (name, bg, fg) {
-            if ansi.iter().all(std::option::Option::is_some) {
-                let a: Vec<String> = ansi.iter().map(|c| format!("0x{:06x}", c.unwrap())).collect();
-                let opt = |c: Option<u32>| c.map_or("None".into(), |v| format!("Some(0x{v:06x})"));
-                let _ = writeln!(
-                    out,
-                    "    ThemeData {{ name: {:?}, bg: 0x{:06x}, fg: 0x{:06x}, sel_bg: {}, sel_fg: {}, ansi: [{}] }},",
-                    n, bg, fg, opt(sel_bg), opt(sel_fg), a.join(", ")
-                );
-            }
+        let colors: Option<Vec<String>> = ansi.iter().map(|c| c.map(|c| format!("0x{c:06x}"))).collect();
+        if let (Some(name), Some(bg), Some(fg), Some(colors)) = (name, bg, fg, colors) {
+            let opt = |c: Option<u32>| c.map_or_else(|| "None".to_string(), |v| format!("Some(0x{v:06x})"));
+            let (sel_bg, sel_fg, ansi) = (opt(sel_bg), opt(sel_fg), colors.join(", "));
+            let _ = writeln!(out, "    ThemeData {{ name: {name:?}, bg: 0x{bg:06x}, fg: 0x{fg:06x}, sel_bg: {sel_bg}, sel_fg: {sel_fg}, ansi: [{ansi}] }},");
         }
     };
 
@@ -49,12 +46,11 @@ fn main() {
         let (k, v) = (k.trim(), v.trim());
         match k {
             "palette" => {
-                if let Some((i, c)) = v.split_once('=') {
-                    if let (Ok(i), Some(c)) = (i.trim().parse::<usize>(), hex(c)) {
-                        if i < 16 {
-                            ansi[i] = Some(c);
-                        }
-                    }
+                if let Some((i, c)) = v.split_once('=')
+                    && let (Ok(i), Some(c)) = (i.trim().parse::<usize>(), hex(c))
+                    && i < 16
+                {
+                    ansi[i] = Some(c);
                 }
             }
             "background" => bg = hex(v),
@@ -67,6 +63,6 @@ fn main() {
     flush(&name, &ansi, bg, fg, sel_bg, sel_fg, &mut out);
     out.push_str("];\n");
 
-    let dest = Path::new(&env::var("OUT_DIR").unwrap()).join("themes_data.rs");
-    fs::write(dest, out).unwrap();
+    let dest = Path::new(&env::var("OUT_DIR").expect("cargo sets OUT_DIR")).join("themes_data.rs");
+    fs::write(dest, out).expect("write the themes");
 }

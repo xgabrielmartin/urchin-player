@@ -1,22 +1,22 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::Arc;
-use std::time::UNIX_EPOCH;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use symphonia::core::meta::{StandardTag, Tag};
 
 use crate::fsx;
+use crate::scroll;
 use crate::search::fold;
 
 pub const UNKNOWN_GENRE: &str = "Unknown Genre";
 pub const UNKNOWN_ARTIST: &str = "Unknown Artist";
 pub const UNKNOWN_ALBUM: &str = "Unknown Album";
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Tags {
     pub title: String,
     pub artist: String,
@@ -33,17 +33,13 @@ fn leading_number(s: &str) -> u16 {
 }
 
 fn take(tags: &mut Tags, t: &Tag) {
-    let value = crate::decode::tag_text(t);
-    let value = value.trim_matches(|c: char| c.is_whitespace() || c == '\0');
-    if value.is_empty() {
-        return;
-    }
+    let value = || crate::decode::tag_text(t);
     let text = |slot: &mut String| {
         if slot.is_empty() {
-            *slot = value.to_string();
+            *slot = value();
         }
     };
-    let number = |n: u64| u16::try_from(n).ok().filter(|n| *n > 0).unwrap_or_else(|| leading_number(value));
+    let number = |n: u64| u16::try_from(n).ok().filter(|n| *n > 0).unwrap_or_else(|| leading_number(&value()));
     match &t.std {
         Some(StandardTag::TrackTitle(_)) => text(&mut tags.title),
         Some(StandardTag::Artist(_)) => text(&mut tags.artist),
@@ -53,7 +49,7 @@ fn take(tags: &mut Tags, t: &Tag) {
         Some(StandardTag::TrackNumber(n)) if tags.track == 0 => tags.track = number(*n),
         Some(StandardTag::DiscNumber(n)) if tags.disc == 0 => tags.disc = number(*n),
         None if tags.track == 0 && matches!(t.raw.key.to_ascii_lowercase().as_str(), "iprt" | "itrk") => {
-            tags.track = leading_number(value);
+            tags.track = leading_number(&value());
         }
         _ => {}
     }
@@ -135,13 +131,10 @@ impl Index {
         let (genre_names, genre_at) = sorted_names(genres);
         let (artist_names, artist_at) = sorted_names(artists);
         let mut album_list: Vec<((String, String), Name)> = albums.into_iter().collect();
-        album_list.sort_by(|((na, aa), a), ((nb, ab), b)| {
-            a.unknown.cmp(&b.unknown).then_with(|| natord::compare(na, nb)).then_with(|| natord::compare(aa, ab))
-        });
-        let album_at: HashMap<(String, String), u32> =
-            album_list.iter().enumerate().map(|(i, (k, _))| (k.clone(), i as u32)).collect();
-        let albums: Vec<Album> =
-            album_list.into_iter().map(|((_, artist), n)| Album { name: n.display, artist: artist_at[&artist] }).collect();
+        album_list
+            .sort_by(|((na, aa), a), ((nb, ab), b)| a.unknown.cmp(&b.unknown).then_with(|| natord::compare(na, nb)).then_with(|| natord::compare(aa, ab)));
+        let album_at: HashMap<(String, String), u32> = album_list.iter().enumerate().map(|(i, (k, _))| (k.clone(), i as u32)).collect();
+        let albums: Vec<Album> = album_list.into_iter().map(|((_, artist), n)| Album { name: n.display, artist: artist_at[&artist] }).collect();
 
         let tracks = rows
             .into_iter()
@@ -189,10 +182,16 @@ struct Cached {
     tags: Tags,
 }
 
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Deserialize)]
 struct CacheFile {
     version: u32,
     files: Vec<Cached>,
+}
+
+#[derive(Serialize)]
+struct CacheFileRef<'a> {
+    version: u32,
+    files: Vec<&'a Cached>,
 }
 
 const CACHE_VERSION: u32 = 1;
@@ -215,22 +214,17 @@ fn load_cache(file: &Path) -> HashMap<PathBuf, Cached> {
     }
 }
 
-fn save_cache(file: &Path, entries: &[Cached]) {
-    let files: Vec<Cached> = entries.iter().filter(|c| c.path.to_str().is_some()).cloned().collect();
-    let Ok(bytes) = serde_json::to_vec(&CacheFile { version: CACHE_VERSION, files }) else { return };
-    if let Some(dir) = file.parent() {
-        let _ = fs::create_dir_all(dir);
-    }
-    let tmp = file.with_extension("json.tmp");
-    if fs::write(&tmp, bytes).is_ok() && fs::rename(&tmp, file).is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
+fn save_cache<'a>(file: &Path, entries: impl Iterator<Item = &'a Cached>) {
+    let files = entries.filter(|c| c.path.to_str().is_some()).collect();
+    let Ok(bytes) = serde_json::to_vec(&CacheFileRef { version: CACHE_VERSION, files }) else { return };
+    let _ = fsx::write_atomic(file, &bytes);
 }
 
 #[derive(Default)]
 pub struct Progress {
     done: AtomicUsize,
     total: AtomicUsize,
+    stop: AtomicBool,
 }
 
 impl Progress {
@@ -244,6 +238,9 @@ impl Progress {
         (self.done.load(Ordering::Relaxed), self.total.load(Ordering::Relaxed))
     }
 }
+
+const BATCH: usize = 200;
+const SAVE_EVERY: Duration = Duration::from_secs(10);
 
 pub fn read_all(root: &Path, cache: Option<&Path>, progress: &Progress) -> Index {
     let paths = fsx::collect_tracks(root);
@@ -260,37 +257,93 @@ pub fn read_all(root: &Path, cache: Option<&Path>, progress: &Progress) -> Index
         progress.done.fetch_add(1, Ordering::Relaxed);
         entry
     };
-    let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 4);
-    let chunk = paths.len().div_ceil(threads).max(1);
-    let entries: Vec<Cached> = std::thread::scope(|s| {
-        let jobs: Vec<_> = paths.chunks(chunk).map(|part| s.spawn(|| part.iter().map(read).collect::<Vec<_>>())).collect();
-        jobs.into_iter().flat_map(|j| j.join().unwrap_or_default()).collect()
-    });
-
-    if let Some(file) = cache {
-        let same = entries.len() == old.len() && entries.iter().all(|e| old.get(&e.path).is_some_and(|o| o.size == e.size && o.mtime == e.mtime));
-        if !same {
-            save_cache(file, &entries);
+    let is_new = |e: &Cached| old.get(&e.path).is_none_or(|o| o.size != e.size || o.mtime != e.mtime);
+    let save_so_far = |entries: &[Cached]| {
+        if let Some(file) = cache.filter(|_| entries.iter().any(is_new)) {
+            let ahead = paths[entries.len()..].iter().filter_map(|p| old.get(p));
+            save_cache(file, entries.iter().chain(ahead));
         }
+    };
+
+    let mut entries: Vec<Cached> = Vec::with_capacity(paths.len());
+    let mut saved = Instant::now();
+    for batch in paths.chunks(BATCH) {
+        if progress.stop.load(Ordering::Relaxed) {
+            save_so_far(&entries);
+            return Index::default();
+        }
+        if saved.elapsed() >= SAVE_EVERY {
+            save_so_far(&entries);
+            saved = Instant::now();
+        }
+        entries.extend(fsx::map_parallel(batch, readers(), read));
+    }
+
+    if let Some(file) = cache
+        && (entries.len() != old.len() || entries.iter().any(is_new))
+    {
+        save_cache(file, entries.iter());
     }
     Index::build(entries.into_iter().map(|e| (e.path, e.tags)).collect())
 }
 
-pub fn tags_of(paths: &[PathBuf], cache: Option<&Path>) -> Vec<Tags> {
-    let old = cache.map(load_cache).unwrap_or_default();
-    let read = |path: &PathBuf| -> Tags {
-        let hit = old.get(path).and_then(|c| stamp(path).filter(|&(size, mtime)| c.size == size && c.mtime == mtime && size != 0).map(|_| c.tags.clone()));
-        hit.unwrap_or_else(|| read_tags(path))
-    };
-    if paths.len() < 32 {
-        return paths.iter().map(read).collect();
+pub struct Scan {
+    root: PathBuf,
+    pub progress: Progress,
+    index: OnceLock<Arc<Index>>,
+}
+
+impl Scan {
+    pub fn start(root: &Path, cache: &Path) -> Arc<Scan> {
+        let scan = Arc::new(Scan { root: root.to_path_buf(), progress: Progress::default(), index: OnceLock::new() });
+        let (work, file) = (scan.clone(), cache.to_path_buf());
+        let spawned = std::thread::Builder::new().name("urchin-library".into()).spawn(move || work.read(&file));
+        if spawned.is_err() {
+            scan.read(cache);
+        }
+        scan
     }
-    let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 4);
-    let chunk = paths.len().div_ceil(threads).max(1);
-    std::thread::scope(|s| {
-        let jobs: Vec<_> = paths.chunks(chunk).map(|part| s.spawn(|| part.iter().map(read).collect::<Vec<_>>())).collect();
-        jobs.into_iter().flat_map(|j| j.join().unwrap_or_default()).collect()
-    })
+
+    fn read(&self, cache: &Path) {
+        let read = std::panic::AssertUnwindSafe(|| read_all(&self.root, Some(cache), &self.progress));
+        let _ = self.index.set(Arc::new(std::panic::catch_unwind(read).unwrap_or_default()));
+    }
+
+    pub fn is_reading(&self) -> bool {
+        self.index.get().is_none()
+    }
+
+    pub fn is_of(&self, root: &Path) -> bool {
+        self.root == root
+    }
+
+    pub fn stop(&self) {
+        self.progress.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+pub struct TagReader {
+    cache: HashMap<PathBuf, Cached>,
+}
+
+impl TagReader {
+    pub fn open(cache: Option<&Path>) -> TagReader {
+        TagReader { cache: cache.map(load_cache).unwrap_or_default() }
+    }
+
+    pub fn tags(&self, path: &Path) -> Tags {
+        let fresh = |c: &&Cached| stamp(path) == Some((c.size, c.mtime)) && c.size != 0;
+        self.cache.get(path).filter(fresh).map_or_else(|| read_tags(path), |c| c.tags.clone())
+    }
+}
+
+pub fn tags_of(paths: &[PathBuf], cache: Option<&Path>) -> Vec<Tags> {
+    let reader = TagReader::open(cache);
+    fsx::map_parallel(paths, readers(), |path| reader.tags(path))
+}
+
+fn readers() -> usize {
+    std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 4)
 }
 
 pub struct Row {
@@ -318,18 +371,13 @@ impl Column {
 
     fn select(&mut self, i: usize, height: usize) {
         self.selected = i.min(self.rows.len().saturating_sub(1));
-        keep_visible(self.selected, &mut self.offset, self.rows.len(), height);
+        self.offset = scroll::to_show(self.selected, self.offset, height);
+        self.fit(height);
     }
-}
 
-fn keep_visible(selected: usize, offset: &mut usize, len: usize, height: usize) {
-    let h = height.max(1);
-    if selected < *offset {
-        *offset = selected;
-    } else if selected >= *offset + h {
-        *offset = selected + 1 - h;
+    fn fit(&mut self, height: usize) {
+        self.offset = self.offset.min(scroll::last_offset(self.rows.len(), height));
     }
-    *offset = (*offset).min(len.saturating_sub(h));
 }
 
 pub type Place = Option<(u32, u32, u32)>;
@@ -338,9 +386,7 @@ pub const SONGS: usize = 3;
 
 pub struct View {
     index: Option<Arc<Index>>,
-    walk: Option<Receiver<Index>>,
-    pub progress: Arc<Progress>,
-    root: PathBuf,
+    scan: Arc<Scan>,
     pub focus: usize,
     pub cols: [Column; 3],
     pub songs: Vec<u32>,
@@ -351,45 +397,10 @@ pub struct View {
 }
 
 impl View {
-    pub fn open(root: PathBuf) -> View {
-        View::open_with(root, Some(cache_file()))
-    }
-
-    pub fn open_with(root: PathBuf, cache: Option<PathBuf>) -> View {
-        let progress = Arc::new(Progress::default());
-        let (tx, rx) = mpsc::channel();
-        let (from, p, c) = (root.clone(), progress.clone(), cache.clone());
-        let spawned = std::thread::Builder::new().name("urchin-library".into()).spawn(move || {
-            let _ = tx.send(read_all(&from, c.as_deref(), &p));
-        });
-        let mut view = View::empty(root.clone(), progress.clone());
-        match spawned {
-            Ok(_) => view.walk = Some(rx),
-            Err(_) => view.set_index(read_all(&root, cache.as_deref(), &progress)),
-        }
-        view
-    }
-
-    #[cfg(test)]
-    pub fn reading_at(done: usize, total: usize) -> View {
-        let progress = Arc::new(Progress::default());
-        progress.set(done, total);
-        View::empty(PathBuf::new(), progress)
-    }
-
-    #[cfg(test)]
-    pub fn with_index(index: Index) -> View {
-        let mut v = View::empty(PathBuf::new(), Arc::new(Progress::default()));
-        v.set_index(index);
-        v
-    }
-
-    fn empty(root: PathBuf, progress: Arc<Progress>) -> View {
+    pub fn of(scan: Arc<Scan>) -> View {
         View {
             index: None,
-            walk: None,
-            progress,
-            root,
+            scan,
             focus: 0,
             cols: Default::default(),
             songs: Vec::new(),
@@ -400,12 +411,27 @@ impl View {
         }
     }
 
+    #[cfg(test)]
+    pub fn reading_at(done: usize, total: usize) -> View {
+        let progress = Progress::default();
+        progress.set(done, total);
+        View::of(Arc::new(Scan { root: PathBuf::new(), progress, index: OnceLock::new() }))
+    }
+
+    #[cfg(test)]
+    pub fn with_index(index: Index) -> View {
+        let scan = Scan { root: PathBuf::new(), progress: Progress::default(), index: OnceLock::from(Arc::new(index)) };
+        let mut v = View::of(Arc::new(scan));
+        v.poll();
+        v
+    }
+
     pub fn locate(&self, path: &Path) -> Place {
         let mut cache = self.located.borrow_mut();
-        if let Some((p, found)) = cache.as_ref() {
-            if p == path {
-                return *found;
-            }
+        if let Some((p, found)) = cache.as_ref()
+            && p == path
+        {
+            return *found;
         }
         let found = self.index.as_ref().and_then(|ix| ix.tracks.iter().find(|t| t.path == path)).map(|t| (t.genre, t.artist, t.album));
         *cache = Some((path.to_path_buf(), found));
@@ -413,19 +439,15 @@ impl View {
     }
 
     pub fn poll(&mut self) {
-        let Some(walk) = &self.walk else { return };
-        match walk.try_recv() {
-            Ok(index) => self.set_index(index),
-            Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => self.set_index(Index::default()),
+        if self.index.is_none() {
+            self.index = self.scan.index.get().cloned();
+            *self.located.borrow_mut() = None;
+            self.rebuild_genres();
         }
-        self.walk = None;
     }
 
-    fn set_index(&mut self, index: Index) {
-        self.index = Some(Arc::new(index));
-        *self.located.borrow_mut() = None;
-        self.rebuild_genres();
+    pub fn progress(&self) -> (usize, usize) {
+        self.scan.progress.get()
     }
 
     pub fn reading(&self) -> bool {
@@ -437,7 +459,7 @@ impl View {
     }
 
     pub fn root(&self) -> &Path {
-        &self.root
+        &self.scan.root
     }
 
     fn rebuild_genres(&mut self) {
@@ -446,12 +468,15 @@ impl View {
         for t in &ix.tracks {
             counts[t.genre as usize] += 1;
         }
-        let rows = with_all(ix.tracks.len(), counts.iter().enumerate().filter(|(_, &n)| n > 0).map(|(i, &n)| Row {
-            id: Some(i as u32),
-            name: ix.genres[i].clone(),
-            by: String::new(),
-            count: n,
-        }));
+        let rows = with_all(
+            ix.tracks.len(),
+            counts.iter().enumerate().filter(|&(_, &n)| n > 0).map(|(i, &n)| Row {
+                id: Some(i as u32),
+                name: ix.genres[i].clone(),
+                by: String::new(),
+                count: n,
+            }),
+        );
         self.cols[0] = Column { rows, ..Column::default() };
         self.rebuild_artists();
     }
@@ -465,12 +490,15 @@ impl View {
             counts[t.artist as usize] += 1;
             total += 1;
         }
-        let rows = with_all(total, counts.iter().enumerate().filter(|(_, &n)| n > 0).map(|(i, &n)| Row {
-            id: Some(i as u32),
-            name: ix.artists[i].clone(),
-            by: String::new(),
-            count: n,
-        }));
+        let rows = with_all(
+            total,
+            counts.iter().enumerate().filter(|&(_, &n)| n > 0).map(|(i, &n)| Row {
+                id: Some(i as u32),
+                name: ix.artists[i].clone(),
+                by: String::new(),
+                count: n,
+            }),
+        );
         self.cols[1] = Column { rows, ..Column::default() };
         self.rebuild_albums();
     }
@@ -484,12 +512,15 @@ impl View {
             counts[t.album as usize] += 1;
             total += 1;
         }
-        let rows = with_all(total, counts.iter().enumerate().filter(|(_, &n)| n > 0).map(|(i, &n)| Row {
-            id: Some(i as u32),
-            name: ix.albums[i].name.clone(),
-            by: ix.artists[ix.albums[i].artist as usize].clone(),
-            count: n,
-        }));
+        let rows = with_all(
+            total,
+            counts.iter().enumerate().filter(|&(_, &n)| n > 0).map(|(i, &n)| Row {
+                id: Some(i as u32),
+                name: ix.albums[i].name.clone(),
+                by: ix.artists[ix.albums[i].artist as usize].clone(),
+                count: n,
+            }),
+        );
         self.cols[2] = Column { rows, ..Column::default() };
     }
 
@@ -516,30 +547,27 @@ impl View {
 
     pub fn select_song(&mut self, i: usize, height: usize) {
         self.song_selected = i.min(self.songs.len().saturating_sub(1));
-        keep_visible(self.song_selected, &mut self.song_offset, self.songs.len(), height);
+        self.song_offset = scroll::to_show(self.song_selected, self.song_offset, height).min(scroll::last_offset(self.songs.len(), height));
     }
 
     pub fn step(&mut self, delta: isize, height: usize) {
         if self.focus == SONGS {
-            let to = (self.song_selected as isize).saturating_add(delta).max(0) as usize;
-            self.select_song(to, height);
+            self.select_song(self.song_selected.saturating_add_signed(delta), height);
         } else {
-            let to = (self.cols[self.focus].selected as isize).saturating_add(delta).max(0) as usize;
-            self.select(self.focus, to, height);
+            self.select(self.focus, self.cols[self.focus].selected.saturating_add_signed(delta), height);
         }
     }
 
     pub fn scroll(&mut self, col: usize, delta: isize, height: usize) {
         let (len, offset) = if col == SONGS { (self.songs.len(), &mut self.song_offset) } else { (self.cols[col].rows.len(), &mut self.cols[col].offset) };
-        let max = len.saturating_sub(height.max(1));
-        *offset = (*offset as isize).saturating_add(delta).clamp(0, max as isize) as usize;
+        *offset = scroll::by(delta, *offset, len, height);
     }
 
     pub fn fit(&mut self, height: usize) {
         for c in &mut self.cols {
-            c.offset = c.offset.min(c.rows.len().saturating_sub(height.max(1)));
+            c.fit(height);
         }
-        self.song_offset = self.song_offset.min(self.songs.len().saturating_sub(height.max(1)));
+        self.song_offset = self.song_offset.min(scroll::last_offset(self.songs.len(), height));
     }
 
     pub fn right(&mut self, height: usize) {
@@ -604,11 +632,7 @@ impl View {
         } else {
             (self.songs_of(self.focus), 0)
         };
-        if paths.is_empty() {
-            None
-        } else {
-            Some((paths, from))
-        }
+        if paths.is_empty() { None } else { Some((paths, from)) }
     }
 
     pub fn highlighted_song(&self) -> Option<&Track> {
@@ -620,15 +644,8 @@ impl View {
     }
 
     pub fn songs_title(&self) -> String {
-        let picked: Vec<&str> = (0..3)
-            .filter(|&c| self.cols[c].id().is_some())
-            .map(|c| self.cols[c].rows[self.cols[c].selected].name.as_str())
-            .collect();
-        if picked.is_empty() {
-            "All Songs".to_string()
-        } else {
-            picked.join(" › ")
-        }
+        let picked: Vec<&str> = (0..3).filter(|&c| self.cols[c].id().is_some()).map(|c| self.cols[c].rows[self.cols[c].selected].name.as_str()).collect();
+        if picked.is_empty() { "All Songs".to_string() } else { picked.join(" › ") }
     }
 
     pub fn picked_name(&self, col: usize) -> String {
@@ -951,7 +968,7 @@ mod tests {
     fn a_view_reads_in_the_background_and_shows_it_when_polled() {
         let dir = scratch("view");
         fs::write(dir.join("a.wav"), wav_with_tags(&[("INAM", "One"), ("IART", "Ann"), ("IGNR", "Pop")])).unwrap();
-        let mut v = View::open_with(dir.clone(), Some(dir.join("c").join("library.json")));
+        let mut v = View::of(Scan::start(&dir, &dir.join("c").join("library.json")));
         for _ in 0..500 {
             v.poll();
             if !v.reading() {
@@ -961,6 +978,45 @@ mod tests {
         }
         assert!(!v.reading());
         assert_eq!(v.cols[0].rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["All", "Pop"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_scan_that_is_stopped_keeps_what_it_read_and_what_it_knew() {
+        let dir = scratch("stopped");
+        let music = dir.join("music");
+        fs::create_dir_all(&music).unwrap();
+        for i in 0..BATCH + 50 {
+            fs::write(music.join(format!("{i:05}.wav")), wav_with_tags(&[("INAM", "One")])).unwrap();
+        }
+        let cache = dir.join("library.json");
+        let known = |file: &Path| load_cache(file).len();
+        let stopped_halfway = || {
+            let _ = fs::remove_file(&cache);
+            let progress = Progress::default();
+            let found = std::thread::scope(|s| {
+                s.spawn(|| {
+                    while progress.get().0 == 0 {
+                        std::thread::yield_now();
+                    }
+                    progress.stop.store(true, Ordering::Relaxed);
+                });
+                read_all(&music, Some(&cache), &progress).tracks.len()
+            });
+            found == 0
+        };
+        assert!((0..200).any(|_| stopped_halfway()), "never stopped in time");
+        assert_eq!(known(&cache), BATCH);
+
+        let again = Progress::default();
+        assert_eq!(read_all(&music, Some(&cache), &again).tracks.len(), BATCH + 50);
+        assert_eq!(known(&cache), BATCH + 50);
+
+        fs::write(music.join("00000.wav"), wav_with_tags(&[("INAM", "Changed")])).unwrap();
+        let early = Progress::default();
+        early.stop.store(true, Ordering::Relaxed);
+        read_all(&music, Some(&cache), &early);
+        assert_eq!(known(&cache), BATCH + 50, "stopping at once forgets nothing");
         let _ = fs::remove_dir_all(&dir);
     }
 }
